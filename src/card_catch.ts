@@ -1,0 +1,98 @@
+// Replies to a card another tool sent (Manychat's comment DM, say) once that tool has gone quiet. The thread opens
+// with its card, the person answers ("Send it", or a typed "yes that'd be interesting"), and nothing follows: AliChat
+// waits CATCH_WAIT_MIN in case the other tool is still running, then runs the automation in setting
+// `card_catch_flow` as if they had tapped that card's button (startAsTapped). Off while that setting is empty.
+// Every thread is judged once (card_catches); a refused start retries after RETRY_AFTER_MS; only inside 24 h.
+
+import * as db from "./db";
+import { logError } from "./health";
+import { NOT_A_YES, startAsTapped } from "./flows";
+import type { Env } from "./setter";
+
+export const CATCH_WAIT_MIN = 3; // long enough for the other tool to answer first, if it's still on
+const WINDOW_MS = 23 * 3600_000; // a bot may only send within 24 h of their last message; keep an hour spare
+const PER_RUN = 5; // each start is a few outside requests; the cron minute shares 50
+
+interface Msg {
+  role: string;
+  text: string;
+  mid: string | null;
+}
+
+// What to do with one thread, oldest message first. "start" = it opens with a card we didn't send, they answered
+// it with a yes, and nobody has written to them since. "no" = they turned it down. null = not this kind of thread.
+// The caller only passes threads with no AliChat send in them (our own cards are handleTypedTap's job).
+export function judge(msgs: Msg[]): "start" | "no" | null {
+  const firstLead = msgs.findIndex((m) => m.role === "lead");
+  if (firstLead < 1) return null; // the thread didn't open with a message from the account
+  if (msgs.slice(firstLead).some((m) => m.role !== "lead")) return null; // someone already answered them
+  const reply = msgs[firstLead].text.replace(/^\[tapped\]\s*/, "").trim();
+  if (!reply || reply.length > 300) return null;
+  return NOT_A_YES.test(reply) ? "no" : "start";
+}
+
+// A start Instagram refused (most often "not the thread owner": the other tool still holds the thread) tries again
+// this long after each failure, then gives up. Still only inside the 24 h window.
+export const RETRY_AFTER_MS = [3600_000, 6 * 3600_000];
+
+export async function catchForeignCards(env: Env, now: number): Promise<void> {
+  const flow = Number(await db.getSetting(env.DB, "card_catch_flow"));
+  if (!flow) return;
+  const wait = Number((await db.getSetting(env.DB, "card_catch_wait_min")) ?? CATCH_WAIT_MIN) * 60_000;
+  const { results: fresh } = await env.DB.prepare(
+    `SELECT l.subscriber_id FROM leads l
+     WHERE l.last_inbound_at BETWEEN ?1 AND ?2 AND l.test = 0 AND l.subscriber_id NOT LIKE 'g:%'
+       AND NOT EXISTS (SELECT 1 FROM card_catches c WHERE c.subscriber_id = l.subscriber_id)
+       AND NOT EXISTS (SELECT 1 FROM flow_sends s WHERE s.subscriber_id = l.subscriber_id AND s.status = 'sent')
+     ORDER BY l.last_inbound_at LIMIT ?3`,
+  )
+    .bind(now - WINDOW_MS, now - wait, PER_RUN * 4)
+    .all<{ subscriber_id: string }>();
+  const { results: due } = await env.DB.prepare(
+    `SELECT c.subscriber_id, c.attempts FROM card_catches c JOIN leads l ON l.subscriber_id = c.subscriber_id
+     WHERE c.status = 'failed' AND c.retry_at <= ?1 AND l.last_inbound_at >= ?2 ORDER BY c.retry_at LIMIT ?3`,
+  )
+    .bind(now, now - WINDOW_MS, PER_RUN)
+    .all<{ subscriber_id: string; attempts: number }>();
+  if (!fresh.length && !due.length) return;
+  const token = await db.getSetting(env.DB, "ig_token");
+  if (!token) return;
+  const thread = async (lead: string) =>
+    judge((await env.DB.prepare(`SELECT role, text, mid FROM messages WHERE subscriber_id = ?1 ORDER BY id LIMIT 40`).bind(lead).all<Msg>()).results);
+  const start = async (lead: string, attempts: number) => {
+    const ok = await startAsTapped(env, token, flow, lead, now).catch(async (e) => {
+      await logError(env.DB, "card catch", `${lead} (try ${attempts})`, e, now);
+      return false;
+    });
+    const next = RETRY_AFTER_MS[attempts - 1];
+    await env.DB.prepare(`UPDATE card_catches SET status = ?2, attempts = ?3, retry_at = ?4 WHERE subscriber_id = ?1`)
+      .bind(lead, ok ? "started" : next ? "failed" : "gave_up", attempts, ok || !next ? null : now + next)
+      .run();
+  };
+  let started = 0;
+  // Retries first: they've waited longest. One that someone has answered since (you, by hand) is done.
+  for (const { subscriber_id: lead, attempts } of due) {
+    if (started >= PER_RUN) break;
+    if ((await thread(lead)) !== "start") {
+      await env.DB.prepare(`UPDATE card_catches SET status = 'skipped', retry_at = NULL WHERE subscriber_id = ?1`).bind(lead).run();
+      continue;
+    }
+    started++;
+    await start(lead, attempts + 1);
+  }
+  for (const { subscriber_id: lead } of fresh) {
+    if (started >= PER_RUN) break;
+    const verdict = await thread(lead);
+    // Every verdict is final: how a thread opened never changes, and a thread someone answered stays answered.
+    if (!verdict) {
+      await env.DB.prepare(`INSERT OR IGNORE INTO card_catches (subscriber_id, trigger_id, status, created_at) VALUES (?1, ?2, 'skipped', ?3)`).bind(lead, flow, now).run();
+      continue;
+    }
+    const claimed = await env.DB.prepare(`INSERT OR IGNORE INTO card_catches (subscriber_id, trigger_id, status, created_at) VALUES (?1, ?2, ?3, ?4)`)
+      .bind(lead, flow, verdict === "no" ? "no" : "starting", now)
+      .run();
+    if (!claimed.meta.changes || verdict === "no") continue;
+    started++;
+    await start(lead, 1);
+  }
+}

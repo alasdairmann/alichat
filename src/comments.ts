@@ -177,15 +177,20 @@ async function sendCommentDm(db: D1Database, token: string | null, ownerLink: st
     return;
   }
 
+  // The public reply is a nice-to-have that counts against Meta's allowances (the DM itself doesn't): skip it while
+  // they run high, so a viral post's DMs aren't the thing that gets refused.
   const reply = trigger.public_reply ? pick(trigger.public_reply) : null;
-  if (reply && token) await replyToComment(token, c.comment_id, reply).catch((e) => logError(db, "public reply", c.comment_id, e, now));
+  if (reply && token && !(await metaBusy(db, now))) await replyToComment(token, c.comment_id, reply).catch((e) => logError(db, "public reply", c.comment_id, e, now));
 }
 
-// Cron: send queued private replies, oldest first, inside what's left of the hour's budget (at most 40 a minute so a
-// backlog drains steadily instead of in one burst). Past the 7-day window they expire.
+// Cron: send queued private replies, oldest first, inside what's left of the hour's budget. At most DRAIN_PER_RUN a
+// minute: each one can be up to 3 outside requests (the DM, a first-contact profile lookup, the public reply) and the
+// whole cron run shares 50 on Workers Free, so the old 40 a minute ran out mid-backlog on a busy day. 12 a minute is
+// still 720 an hour, above Instagram's 700 budget, so the hour's budget stays the limit. Past 7 days they expire.
+export const DRAIN_PER_RUN = 12;
 export async function drainComments(db: D1Database, token: string | null, ownerLink: string, now: number): Promise<number> {
   await db.prepare(`UPDATE comments SET status = 'expired' WHERE status = 'queued' AND created_at < ?1`).bind(now - REPLY_WINDOW_MS).run();
-  const room = Math.min(40, HOURLY_BUDGET - (await sentLastHour(db, now)));
+  const room = Math.min(DRAIN_PER_RUN, HOURLY_BUDGET - (await sentLastHour(db, now)));
   if (room <= 0) return 0;
   const { results } = await db
     .prepare(`SELECT * FROM comments WHERE status = 'queued' AND retry_at <= ?1 ORDER BY created_at LIMIT ?2`)

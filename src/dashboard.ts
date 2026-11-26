@@ -21,6 +21,7 @@ import { sendDraft, type Env } from "./setter";
 import { icon, STAGE_COLOR } from "./theme";
 import { resolveThread, type MediaRow, type Resolved } from "./attachments";
 import { actsHtml, messageHtml, previewText, quoteHtml, THREAD_ASSETS } from "./thread_view";
+import { cachedReads } from "./readcache";
 
 // Marks drafts that are really the owner typing in the inbox, so they don't count as AI messages.
 export const MANUAL_NOTE = "sent by hand from the inbox";
@@ -280,7 +281,9 @@ export async function inboxPage(env: Env, who: Role, q: URLSearchParams, now: nu
     .all<InboxRow>();
   const more = results.length > PAGE;
   if (more) results.pop();
-  const total = (await env.DB.prepare(`SELECT COUNT(*) n FROM leads l WHERE ${where}`).bind(...args).first<{ n: number }>())?.n ?? 0;
+  // Counting reads every contact; the live Inbox re-renders on each new message, so on a busy day this ran thousands
+  // of times. A count up to 5 minutes old is fine here (src/readcache.ts).
+  const total = (await cachedReads(env.DB, now).prepare(`SELECT COUNT(*) n FROM leads l WHERE ${where}`).bind(...args).first<{ n: number }>())?.n ?? 0;
   const { results: allTags } = await env.DB.prepare(
     `SELECT DISTINCT t.tag FROM lead_tags t JOIN leads l ON l.subscriber_id = t.subscriber_id WHERE ?1 = 'admin' OR l.test = 1 ORDER BY t.tag`,
   )
@@ -543,7 +546,7 @@ var d=parse(h);swap(".convs",d,false);swap(".ib-side",d,false);var th=document.q
 if(!document.querySelector(".msgs .pending")&&swap(".msgs",d,true))ready(document.querySelector(".msgs"))}).finally(function(){busy=false;if(again){again=false;now()}})}
 function now(){if(busy){again=true;return}busy=true;pull()}
 function sock(){try{ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/admin/live/ws")}catch(e){ws=null;return}
-ws.onmessage=function(e){if(e.data==="pong")return;clearTimeout(soon);soon=setTimeout(now,100)};ws.onclose=function(){ws=null;setTimeout(sock,2000)}}
+ws.onmessage=function(e){if(e.data==="pong")return;if(soon)return;soon=setTimeout(function(){soon=null;now()},2000)};ws.onclose=function(){ws=null;setTimeout(sock,2000)}}
 function tick(){if(document.hidden||busy)return;if(ws&&ws.readyState===1&&Date.now()-polled<15000)return;polled=Date.now();fetch(stampUrl(),{credentials:"same-origin"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(!j)return;
 if(last!==null&&j.v!==last){busy=true;pull()}last=j.v}).catch(function(){})}
 function load(href){var c=cache[href];if(c&&Date.now()-c.t<15000)return c.p;var p=fetch(href,{credentials:"same-origin"}).then(function(r){if(!r.ok)throw r;return r.text()});

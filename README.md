@@ -6,6 +6,8 @@
 
 It runs on your own Cloudflare account through Instagram's official API. Your contacts and conversations sit in your own database, and there's no per-contact pricing. If you've used Manychat for Instagram, you'll know your way around: AliChat replaced it for us, for about $5 a month instead of $50 to $150.
 
+**How much it handles for free.** On Cloudflare's free plan, about **500 new commenters a day, every day**, or about **800 on a single busy day**, with up to **700 comment DMs an hour** (Instagram's own cap, on any plan). Conversations after that first DM have no practical limit. Past that, Cloudflare's Workers Paid plan ($5 a month) covers tens of thousands a day. These are estimates for a short comment → DM → email flow; the details and how we worked them out are in [docs/LIMITS.md](docs/LIMITS.md).
+
 **You don't need to know how to code.** One command sets it up and tells you what to click.
 
 > **Setting this up with an AI (Claude Code, Codex, Cursor…)?** Clone the repo, open the folder in your AI tool and say **"set this up"**. Point it at [SETUP.md](SETUP.md): that's the runbook it should follow, step by step. Before you start, read [What we learned the hard way](#what-we-learned-the-hard-way) below. Meta's setup is the confusing part, and that section saves you about two hours.
@@ -110,8 +112,8 @@ Meta changed how new apps connect to Instagram in late 2026, and the original gu
 7. **Add yourself as an Instagram tester** (App roles → Roles), then accept the invite in Instagram: Settings → Website permissions → Apps and websites → Tester invites.
 8. **Test from a second account.** A DM to yourself doesn't count. `npm run check` shows when Instagram last delivered something. It should be a few seconds after you send, not a minute.
 9. **Still running Manychat on the same account?** Never run the same keyword in both, or people get two DMs. Move a keyword over, then switch Manychat's automation **off** (don't delete it, so you can roll back). When you're fully moved, disconnect Instagram in Manychat's settings: Instagram gives each conversation to one app, and Manychat holds onto the ones it touched.
-10. **Meta caps your app at about 200 calls an hour** (per user of your Meta app, which usually means just you). AliChat keeps its background checks small, pauses them at 75%, and retries any DM Meta refuses. The **Meta API** meter on Home shows where you are; [docs/META-API-BUDGET.md](docs/META-API-BUDGET.md) explains what uses the calls.
-11. **The free Cloudflare plan runs out of database reads** if you import a big contact list or history, and then everything stops until midnight UTC. Workers Paid ($5 a month) removes that limit.
+10. **Meta caps your app at about 200 calls an hour** (per user of your Meta app, which usually means just you), but **sending DMs doesn't count toward it**: Meta limits messaging separately, at 100 a second, and comment DMs at 750 an hour. What counts is AliChat's background checks, profile lookups and public comment replies. AliChat keeps those small and pauses them at 75%, and retries any DM Meta refuses. The **Meta API** meter on Home shows where you are; [docs/META-API-BUDGET.md](docs/META-API-BUDGET.md) explains what uses the calls.
+11. **The free Cloudflare plan has daily limits** (database rows written run out first, at roughly 800 new commenters in a day; a big history import can use up the reads), and then everything stops until midnight UTC. Workers Paid ($5 a month) removes them. Numbers: [docs/LIMITS.md](docs/LIMITS.md).
 
 ## Two ways to use it
 

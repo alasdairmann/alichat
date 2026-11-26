@@ -12,6 +12,8 @@ import { getLead, getSetting, recordInbound, setSetting } from "./db";
 import { flowClick, flowSignals, handleInboundFlow, handlePostback, handleRead, parsePostbacks, parseReads, runDueFlows, runDueWaits } from "./flows";
 import { handleReport, pushToGrokbot } from "./substack";
 import { substackCsv, substackPage, substackPost } from "./substack_page";
+import { catchForeignCards } from "./card_catch";
+import { missedPage } from "./missed";
 import { handleClick } from "./links";
 import { getSubscriber, parseInbound } from "./manychat";
 import { authorizeUrl, exchangeCode, fetchProfile, loadAccount, setAccount, parseComments, parseMessageUpdates, parseParts, parseReplies, parseSignedRequest, parseWebhook, subscribe, verifySignature } from "./meta";
@@ -225,6 +227,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
       const e = await withSettings(env);
       if (pathname === "/admin/substack") return req.method === "POST" ? substackPost(e, req, who) : substackPage(e, who);
       if (pathname === "/admin/substack.csv") return substackCsv(e, who);
+      if (pathname === "/admin/missed") return missedPage(e, req, who);
       if (pathname.startsWith("/admin/flows")) return req.method === "POST" ? flowsAdminPost(e, req, pathname, who) : flowsPage(e, req, pathname, who);
       if (pathname.startsWith("/admin/automations/") && req.method === "POST") return flowsAdminPost(e, req, pathname, who);
       const own = await consoleRoute(e, req, pathname, who);
@@ -256,6 +259,7 @@ export default {
           cronStep(e, "setter", Date.now(), () => tick(e, Date.now())),
           cronStep(e, "flow delays", Date.now(), () => runDueFlows(e, Date.now())),
           cronStep(e, "email waits", Date.now(), () => runDueWaits(e, Date.now())), // "Ask for email" steps nobody answered
+          cronStep(e, "card catch", Date.now(), () => catchForeignCards(e, Date.now())), // yeses to another tool's card it never answered
           cronStep(e, "grokbot push", Date.now(), () => pushToGrokbot(e, ORIGIN, Date.now())), // captured emails -> Substack
           cronStep(e, "comment queue", Date.now(), async () => drainComments(e.DB, await getSetting(e.DB, "ig_token"), e.LINK, Date.now())),
           cronStep(e, "comment backfill", Date.now(), () => syncComments(e, Date.now())), // comments the webhook missed

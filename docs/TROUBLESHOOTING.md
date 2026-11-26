@@ -62,7 +62,7 @@ These are the steps in `MY-SETUP.md`. The step number is where to look.
 
 - **"The requested user cannot be found"**: that account was deleted or blocked you. Nothing to fix.
 - **Sent too late**: more than 24 hours since their last message. Instagram's rule, and AliChat doesn't try.
-- **"Application request limit reached" / "DM held (Meta limit)"**: Meta caps how many calls your app makes per hour (about 200 × its daily users). AliChat keeps the reply and sends it again after 2, 4, 8… minutes (up to about 4 hours, inside the 24-hour window), and its background checks pause until there's room. The **Meta API** meter on Home shows how much of the hour is used. Comment DMs are retried the same way for up to 7 days.
+- **"Application request limit reached" / "DM held (Meta limit)"**: Meta caps how many calls your app makes per hour (about 200 × its daily users, not counting DMs themselves) and how fast it can message (100 a second, 750 comment DMs an hour). AliChat keeps the reply and sends it again after 2, 4, 8… minutes (up to about 4 hours, inside the 24-hour window), and its background checks pause until there's room. The **Meta API** meter on Home shows how much of the hour is used. Comment DMs are retried the same way for up to 7 days.
 - **"DM held (busy minute)"**: that minute's run used up Cloudflare's 50 outside requests (Workers Free) before this DM went out, so Meta never saw it. It goes out a minute later. Follow-ups and email-question timeouts already go at most 10 a minute, so these should be rare.
 - **"not the thread owner"**: another DM tool on the same Instagram account owns that conversation. Don't run the same keyword in two tools.
 - **Buttons don't show**: buttons and quick replies only appear in the Instagram phone app, not on desktop.
@@ -77,7 +77,7 @@ These are the steps in `MY-SETUP.md`. The step number is where to look.
 
 ## Everything stopped at once
 
-On Cloudflare's free plan the database can only be read so much per day. A busy inbox uses it up, and then the console, your automations and incoming messages all pause until midnight UTC. Nothing is lost: missed comments and messages are picked up afterwards. The lasting fix is Workers Paid ($5 a month): dash.cloudflare.com → Workers & Pages → Plans.
+On Cloudflare's free plan the database can only be read and written so much per day (about 800 new commenters' worth; see [LIMITS.md](LIMITS.md)). A very busy day or a big import uses it up, and then the console, your automations and incoming messages all pause until midnight UTC. Nothing is lost: missed comments and messages are picked up afterwards. The lasting fix is Workers Paid ($5 a month): dash.cloudflare.com → Workers & Pages → Plans.
 
 ## Watching it live
 

@@ -42,20 +42,30 @@ The "at most" column only happens while AliChat is catching up after Instagram d
 
 ### Replies (only when people comment or DM)
 
+**Sending DMs doesn't use these allowances.** Meta's Instagram docs: "Calls to the Instagram Platform endpoints, excluding messaging, are counted against the calling app's call count." Messaging has its own limits instead, per Instagram account (developers.facebook.com/docs/instagram-platform/overview, Rate Limiting):
+
+| Messaging limit (Meta's figures) | Allowance |
+| --- | --- |
+| Text, links, reactions, stickers (this covers seen and typing dots too) | 100 calls a **second** |
+| Audio or video messages | 10 calls a second |
+| Private replies (the DM answering a comment, on posts and reels) | **750 an hour** |
+| Conversations API (the missed-DM check) | 2 calls a second |
+
+AliChat sends nowhere near 100 a second, so for DMs the only limit you'll meet is **750 comment DMs an hour**. AliChat keeps to 700 (`HOURLY_BUDGET` in `src/comments.ts`); past that a comment waits in a queue and goes out in order, inside Instagram's 7-day window for replying to a comment.
+
+What a contact can cost against the allowances on this page:
+
 | What happens | Calls |
 | --- | --- |
-| Someone new DMs or comments for the first time | 1 to look up their name and picture |
+| Someone new DMs or comments for the first time | 1 to look up their name and picture (skipped while busy, see below) |
 | A DM arrives with a photo, voice note, video or shared post | 1 per attachment (2 for a shared post) |
-| An automation sends a message | 2 per bubble (typing dots + the message) |
 | An automation checks "follows you" | 1 |
-| The AI replies | 1 for "seen", then 2 per bubble. A 2-bubble reply = 5. |
-| The AI reacts with a ❤️ | 1 |
-| Someone comments a keyword | 1 for the DM, +1 if the automation also replies publicly to the comment |
+| Someone comments a keyword and the automation also replies publicly | 1 for the public reply (skipped while busy) |
 | You open the automation editor in the console | 2 (it lists your posts and stories) |
 
-**Typical costs:**
-- A keyword comment from a new person, with a 2-bubble automation DM: about **6 calls**.
-- A back-and-forth with the AI (5 replies of 2 bubbles each): about **25 calls**.
+**Typical costs:** a keyword comment from a new person is about **1–2 calls** (profile lookup, public reply); the DMs are free here.
+
+**While busy** (either allowance at 75%+, or Meta refused a call in the last 15 minutes) AliChat also skips the optional per-contact calls: first-contact profile lookups (the hourly refresh fills names and pictures in later) and public comment replies. DMs keep going. Once the hourly number passes 50%, AliChat checks it every 5 minutes instead of 15, so the 75% line trips and lifts in time.
 
 ## The budget, with one user (about 110 calls an hour in practice)
 
@@ -64,14 +74,14 @@ Worked in calls, at the ~1.8 time-to-calls ratio measured on 26 Nov (trust Home'
 | Slice | Calls per hour | What it covers |
 | --- | --- | --- |
 | Background checks (normal) | 10–45 | The table above (the Automation page shows yours live) |
-| Free for replies, below the 75% line | about 40–75 | Roughly **5–10 people an hour going all the way through a comment → "Send it" → email funnel** (about 10 calls each with the profile lookup), or 2–3 full AI conversations |
-| Reserved above 75% | about 30 | Background checks stand down here; only replies use it |
+| Free for per-contact calls, below the 75% line | about 40–75 | Profile lookups and public comment replies: roughly **25–50 new commenters an hour** at 1–2 calls each. The DMs themselves don't count (see above). |
+| Reserved above 75% | about 30 | Background checks, first-contact profile lookups and public replies stand down here |
 
-Past that, nothing is lost, just late: a DM Meta refuses waits and is sent again (automation DMs for up to about 4 hours inside the 24-hour window, comment DMs for up to 7 days).
+Past that, nothing is lost, just late or plainer: a DM Meta refuses waits and is sent again (automation DMs for up to about 4 hours inside the 24-hour window, comment DMs for up to 7 days); a contact whose profile lookup was skipped gets their name and picture from the hourly refresh.
 
 **Follow-ups after a busy post.** A post that brings 100 comments today brings 100 "2 hours later" and "20 hours later" follow-ups at the same time tomorrow. AliChat sends at most **10 a minute** (oldest first), so one cron run can't run out of Cloudflare's 50 outside requests. That also spreads them over the hour instead of spending Meta's whole hour in one minute. "Ask for email" questions nobody answered go out the same way, 10 a minute.
 
-**If your posts regularly bring more than ~10 keyword comments an hour,** that's the point to cut background calls further:
+**If your posts regularly bring more than ~50 keyword comments an hour,** that's the point to cut background calls further:
 1. Turn off automations on old posts you no longer promote (each older post costs about 1 call a day; each post from the last 3 days about 1 an hour).
 2. Turn off the profile picture refresh (saves up to 20; Inbox pictures go blank a few days after someone's last message).
 

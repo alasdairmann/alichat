@@ -52,11 +52,11 @@ Setup makes them on your computer and puts them in two places:
 
 ## Meta's hourly call limit
 
-Every time AliChat talks to Instagram (sending a DM, checking for comments) it uses a "call", and Meta allows your app about 200 an hour. AliChat's safety-net checks run every 15 minutes and pause when the limit is 75% used, and a DM Meta turns away is sent again a few minutes later. The **Meta API** meter on Home shows how much of the hour is used. The full breakdown, check by check: [META-API-BUDGET.md](META-API-BUDGET.md).
+Every time AliChat talks to Instagram it uses a "call". Meta allows your app about 200 an hour for things like checking for comments and looking up a new contact's name, but **sending DMs doesn't count**: messaging has its own limits (100 a second, and 750 comment DMs an hour). AliChat's safety-net checks run every 15 minutes and pause when the limit is 75% used, along with profile lookups and public comment replies, and a DM Meta turns away is sent again a few minutes later. The **Meta API** meter on Home shows how much of the hour is used. The full breakdown, check by check: [META-API-BUDGET.md](META-API-BUDGET.md).
 
 ## What it costs to run
 
-- **Cloudflare's free plan** covers a quiet account. Its main limit is how much the database can be read in a day; a busy inbox runs through it, and then everything pauses until midnight UTC. Workers Paid ($5 a month) lifts that limit. Move to it once people are messaging you every day.
+- **Cloudflare's free plan** covers about 500 new commenters a day (about 800 on a single busy day). Its daily limits are how much the database can be written and read; go over and everything pauses until midnight UTC. Workers Paid ($5 a month) lifts them. Move to it once you're regularly near those numbers. Details: [LIMITS.md](LIMITS.md).
 - **The AI replies**, if you turn them on, are billed by Anthropic for what they write: roughly a few cents per conversation.
 - **Instagram and Meta** charge nothing.
 

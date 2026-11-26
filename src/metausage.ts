@@ -16,6 +16,9 @@ export const BUSY_PCT = 75; // at or over this, background checks skip their tur
 const APP_FRESH_MS = 20 * 60_000; // the hourly number: a reading older than this says nothing about the hour we're in
 const IG_FRESH_MS = 2 * 60 * 60_000; // the 24-hour number moves slowly
 export const PROBE_EVERY_MS = 15 * 60_000;
+// While the hourly number is past half, look every 5 minutes instead, so the 75% line trips (and lifts) in time.
+export const PROBE_BUSY_MS = 5 * 60_000;
+const BUSY_WATCH_PCT = 50;
 
 export interface MetaUsage {
   app: Gauge | null;
@@ -47,7 +50,9 @@ export async function flushMetaUsage(d1: D1Database): Promise<void> {
 // Cron: ask Meta for the app's hourly number every 15 minutes (it's only reported to app-token calls).
 export async function probeIfDue(env: Env, now: number): Promise<void> {
   const last = Number((await db.getSetting(env.DB, "meta_probe_at")) ?? 0);
-  if (now - last < PROBE_EVERY_MS - 5_000) return;
+  const app = usageState.app ?? (await readMetaUsage(env.DB)).app;
+  const every = app && now - app.at < APP_FRESH_MS && app.pct >= BUSY_WATCH_PCT ? PROBE_BUSY_MS : PROBE_EVERY_MS;
+  if (now - last < every - 5_000) return;
   await db.setSetting(env.DB, "meta_probe_at", String(now));
   await probeAppUsage(env.META_IG_APP_ID, env.META_APP_SECRET);
 }

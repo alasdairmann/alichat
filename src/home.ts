@@ -12,6 +12,7 @@ import { barRow, CHART_JS, lineChart } from "./charts";
 import { agoLong, RANGE_LABEL, RANGES, type Range } from "./dashboard";
 import * as db from "./db";
 import { recentProblems } from "./health";
+import { cachedReads, READ_CACHE_MS, slot } from "./readcache";
 import type { Env } from "./setter";
 import { icon } from "./theme";
 
@@ -68,7 +69,10 @@ function delta(cur: number | null, prev: number | null | undefined, kind: "count
 }
 
 export async function homePage(env: Env, who: Role, range: Range, now: number, tzMin = 0): Promise<Response> {
-  const D = env.DB;
+  // Home's numbers are counts over every contact, message and send in the range: kept 5 minutes (src/readcache.ts),
+  // asked with times rounded to that period so a reload asks the same question. Problems and the meters stay live.
+  const D = cachedReads(env.DB, now);
+  const t = slot(now);
   const w = homeWindow(range, now, tzMin);
   const one = async <T>(sql: string, ...binds: unknown[]) => (await D.prepare(sql).bind(...binds).first<T>()) as T;
 
@@ -99,7 +103,7 @@ export async function homePage(env: Env, who: Role, range: Range, now: number, t
       to,
     );
 
-  const end = now + 1;
+  const end = t + READ_CACHE_MS; // the end of this cache period: everything up to now
   const [inNow, newNow, reachNow] = [await inbound(w.since, end), await fresh(w.since, end), await reach(w.since, end)];
   const [inPrev, newPrev, reachPrev] = w.prev === null ? [null, null, null] : [await inbound(w.prev, w.since), await fresh(w.prev, w.since), await reach(w.prev, w.since)];
 
@@ -161,8 +165,8 @@ export async function homePage(env: Env, who: Role, range: Range, now: number, t
   );
 
   const contacts = (await one<{ n: number }>(`SELECT COUNT(*) AS n FROM leads l WHERE ?1 = ?1 AND ${SCOPE}`, 0, who)).n;
-  const open = (await one<{ n: number }>(`SELECT COUNT(*) AS n FROM leads l WHERE l.last_inbound_at > ?1 AND ${SCOPE}`, now - db.WINDOW_MS, who)).n;
-  const problems = who === "admin" ? await recentProblems(D, now - DAY) : [];
+  const open = (await one<{ n: number }>(`SELECT COUNT(*) AS n FROM leads l WHERE l.last_inbound_at > ?1 AND ${SCOPE}`, t - db.WINDOW_MS, who)).n;
+  const problems = who === "admin" ? await recentProblems(env.DB, now - DAY) : [];
   // Cloudflare plan usage, owner only (cached 10 min in settings, so most loads make no outside call).
   const usage =
     who === "admin" ? usageWidget(await cloudflareUsage(env, now), !!env.CF_USAGE_TOKEN, now) + metaWidget(await readMetaUsage(env.DB), now) : "";

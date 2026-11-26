@@ -153,12 +153,17 @@ export const leadSpokeLast = (l: string) => {
 
 // Active leads whose thread ends on an unanswered lead message with no draft yet, quiet for `quietMs`,
 // still inside the 24h window. A handoff doesn't count as an answer: a lead with one is active again only after a resume.
+// Runs every minute (and again for the health check), so it opens with a one-row cut: the thread's newest message is
+// theirs, or a handoff hold-on line may sit after it. Most threads in the window end on our message, and without the
+// cut each one paid for the full leadSpokeLast check.
 export async function leadsNeedingDraft(db: D1Database, now: number, quietMs: number, onlyAiOn = false): Promise<Lead[]> {
   const { results } = await db
     .prepare(
       `SELECT l.* FROM leads l
        WHERE l.status = 'active'${onlyAiOn ? " AND l.ai_on = 1" : ""}
          AND l.last_inbound_at <= ?1 AND l.last_inbound_at > ?2
+         AND ((SELECT role FROM messages WHERE subscriber_id = l.subscriber_id ORDER BY id DESC LIMIT 1) = 'lead'
+           OR EXISTS (SELECT 1 FROM drafts WHERE subscriber_id = l.subscriber_id AND action = 'handoff' AND status = 'sent'))
          AND ${leadSpokeLast("l")}
          AND NOT EXISTS (SELECT 1 FROM lead_tags WHERE subscriber_id = l.subscriber_id AND tag = 'friend')
          AND (SELECT MAX(id) FROM messages WHERE subscriber_id = l.subscriber_id AND role = 'lead')

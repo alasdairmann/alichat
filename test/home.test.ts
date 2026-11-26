@@ -158,7 +158,7 @@ describe("charts", () => {
 });
 
 describe("the shell and its other pages", () => {
-  it("the sidebar is Home, Contacts, Automation, Inbox, (Substack once it's in use,) Settings, then the collapse button, My Profile and the light / dark toggle", async () => {
+  it("the sidebar is Home, Contacts, Automation, Inbox, Missed, (Substack once it's in use,) Settings, then the collapse button, My Profile and the light / dark toggle", async () => {
     const env = makeEnv();
     const navOf = (html: string) => [...html.matchAll(/<a class="nv[^"]*" href="([^"]+)" title="([^"]+)"/g)].map((m) => `${m[2]} ${m[1]}`);
     // Substack is optional: hidden until Grokbot is set up.
@@ -170,6 +170,7 @@ describe("the shell and its other pages", () => {
       "Contacts /admin/contacts",
       "Automation /admin/automations",
       "Inbox /admin/inbox",
+      "Missed /admin/missed",
       "Substack /admin/substack",
       "Settings /admin/settings",
       "My Profile /admin/profile",

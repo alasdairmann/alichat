@@ -446,7 +446,20 @@ export async function recentStories(token: string): Promise<Story[]> {
 // Cloudflare's per-run cap on outside requests (50 a run on the free plan, 1,000 on Workers Paid).
 export const SUBREQUEST_LIMIT = /too many subrequests/i;
 
+// Calls that only make things look nicer (a new contact's name and picture) wait while Meta's allowance runs high: going
+// by this isolate's own readings (the Instagram figure arrives on every call's headers), at the same 75% line the
+// background checks use. Sending DMs is never held back: Meta counts messaging separately, per second, not against
+// these allowances. A skipped profile is picked up by the hourly refresh (src/profiles.ts) once things settle.
+export const OPTIONAL_PAUSE_PCT = 75;
+export function optionalCallsPaused(now: number): boolean {
+  const { app, ig, limited } = usageState;
+  if (limited && limited.until > now) return true;
+  if (app && now - app.at < 20 * 60_000 && app.pct >= OPTIONAL_PAUSE_PCT) return true;
+  return Boolean(ig && now - ig.at < 2 * 60 * 60_000 && ig.pct >= OPTIONAL_PAUSE_PCT);
+}
+
 export async function fetchProfile(token: string, leadId: string): Promise<{ username: string | null; name: string | null; pic: string | null }> {
+  if (optionalCallsPaused(Date.now())) return { username: null, name: null, pic: null };
   try {
     const p = await graph<{ username?: string; name?: string; profile_pic?: string }>(`/${leadId}?fields=name,username,profile_pic`, {
       headers: { Authorization: `Bearer ${token}` },

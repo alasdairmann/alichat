@@ -26,9 +26,11 @@ export async function usageLines(d1: D1Database, now: number): Promise<UsageLine
   const hot = (await db.getSetting(d1, "dm_sync_hot")) === "1";
   const stale = await d1
     .prepare(
-      `SELECT COUNT(*) AS n FROM leads WHERE (profile_at IS NULL OR profile_at < ?1) AND members IS NULL AND COALESCE(last_at, created_at) > ?2`,
+      // Only ever shows up to PER_TICK, so stop counting there: a full count read a month of contacts on every load.
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM leads WHERE (profile_at IS NULL OR profile_at < ?1) AND members IS NULL
+         AND COALESCE(last_at, created_at) > ?2 ORDER BY COALESCE(last_at, created_at) DESC LIMIT ?3)`,
     )
-    .bind(now - 3 * 24 * 60 * 60_000, now - 30 * 24 * 60 * 60_000)
+    .bind(now - 3 * 24 * 60 * 60_000, now - 30 * 24 * 60 * 60_000, PER_TICK)
     .first<{ n: number }>();
   const armed = await d1.prepare(`SELECT 1 FROM triggers WHERE source = 'comment' AND media_id = ?1 AND enabled = 1 AND deleted_at IS NULL LIMIT 1`).bind(NEXT_POST).first();
   const lines: UsageLine[] = [];
@@ -64,7 +66,7 @@ ${limited ? `<p class="au-use-lim">Meta is refusing calls right now. Background 
 ${meter("App", "hourly", app ? app.pct : null)}${meter("Instagram", "24 h", ig ? ig.pct : null)}
 <h4>Background checks, per hour</h4>
 <ul>${rows}</ul>
-<div class="au-use-t"><div><span>Total</span><b>≈ ${total} of ~${APP_LIMIT}</b></div>${bar(share)}<small>Replies to people use the rest: about 2 calls per message bubble.</small></div>
+<div class="au-use-t"><div><span>Total</span><b>≈ ${total} of ~${APP_LIMIT}</b></div>${bar(share)}<small>DMs themselves don't count here: Meta limits messaging per second (100 a second), and comment DMs to 750 an hour, separately.</small></div>
 </section>`;
 }
 

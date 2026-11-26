@@ -531,12 +531,21 @@ async function claim(d: D1Database, triggerId: number, lead: string, now: number
   return Boolean(retry.meta.changes);
 }
 
-async function enter(env: FlowEnv, token: string, t: Trigger, lead: string, now: number, extra: Partial<Run>, media: string | null = null): Promise<Run | null> {
+async function enter(
+  env: FlowEnv,
+  token: string,
+  t: Trigger,
+  lead: string,
+  now: number,
+  extra: Partial<Run>,
+  media: string | null = null,
+  start: (run: Run) => [string, string] = () => ["trigger", "next"],
+): Promise<Run | null> {
   if (!(await claim(env.DB, t.id, lead, now, media))) return null;
   const run = await makeRun(env, token, t, lead, now, extra);
   const done = (status: string) => env.DB.prepare(`UPDATE flow_starts SET status = ?3 WHERE trigger_id = ?1 AND subscriber_id = ?2`).bind(t.id, lead, status).run();
   try {
-    await walk(run, "trigger", "next");
+    await walk(run, ...start(run));
   } catch (e) {
     await done(run.first ? "sent" : "failed");
     throw e;
@@ -549,6 +558,20 @@ export async function startFlow(env: FlowEnv, token: string, triggerId: number, 
   const t = await getTrigger(env.DB, triggerId);
   if (!live(t)) return false;
   return Boolean(await enter(env, token, t, leadId, now, { text }));
+}
+
+// For a card another tool sent (src/card_catch.ts): run the automation as if they had tapped the first button on its
+// first message (that card is the one they already got), or from the top when that message has no button to tap.
+// One run per person per automation, like any start.
+export async function startAsTapped(env: FlowEnv, token: string, triggerId: number, leadId: string, now: number): Promise<boolean> {
+  const t = await getTrigger(env.DB, triggerId);
+  if (!live(t)) return false;
+  const from = (run: Run): [string, string] => {
+    const first = run.g.nodes.find((n) => n.id === target(run.g, "trigger", "next") && n.kind === "message");
+    const btn = first ? (first.data as MessageData).bubbles.flatMap((b) => b.buttons ?? []).find((b) => b.url === undefined && target(run.g, first.id, b.id)) : undefined;
+    return first && btn ? [first.id, btn.id] : ["trigger", "next"];
+  };
+  return Boolean(await enter(env, token, t, leadId, now, {}, null, from));
 }
 
 // Comment-to-DM: the flow's first message goes out as the private reply. Null = nothing sent (already ran for them,
@@ -847,7 +870,7 @@ export async function runDueWaits(env: Env, now: number): Promise<void> {
 
 // ---------- a typed reply instead of a tap ----------
 
-const NOT_A_YES = /^\s*(no|nah|nope|not now|not interested|stop|unsubscribe|don'?t|dont)\b/i;
+export const NOT_A_YES = /^\s*(no|nah|nope|not now|not interested|stop|unsubscribe|don'?t|dont)\b/i;
 const TYPED_TAP_MS = 7 * 24 * 3600_000; // as long as a comment's private reply can be answered
 
 // "Yes" typed under a message with a Send it button: people do it all the time (and desktop Instagram shows no

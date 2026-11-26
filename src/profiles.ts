@@ -2,7 +2,7 @@
 // stored as images) and looked up again every few days, newest threads first, a batch per cron tick.
 
 import * as db from "./db";
-import { fetchProfile, SUBREQUEST_LIMIT } from "./meta";
+import { fetchProfile, optionalCallsPaused, SUBREQUEST_LIMIT } from "./meta";
 import type { Env } from "./setter";
 
 const STALE_MS = 3 * 24 * 60 * 60 * 1000;
@@ -24,7 +24,8 @@ export async function saveProfile(d1: D1Database, leadId: string, p: { username:
 
 export async function refreshProfiles(env: Env, now: number): Promise<void> {
   const token = await db.getSetting(env.DB, "ig_token");
-  if (!token) return;
+  // fetchProfile would hand back blanks while optional calls are paused: don't mark anyone refreshed with nothing.
+  if (!token || optionalCallsPaused(now)) return;
   const { results } = await env.DB.prepare(
     `SELECT subscriber_id FROM leads WHERE (profile_at IS NULL OR profile_at < ?1) AND members IS NULL AND COALESCE(last_at, created_at) > ?3
      ORDER BY COALESCE(last_at, created_at) DESC LIMIT ?2`,
