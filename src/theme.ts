@@ -174,6 +174,8 @@ input[type=checkbox]{width:auto}
 button{font:inherit;font-size:14px;font-weight:600;line-height:18px;margin:8px 8px 0 0;padding:7px 16px;border-radius:8px;border:0;background:var(--pri);color:#fff;cursor:pointer}
 button:hover{background:color-mix(in srgb,var(--pri) 88%,#000)}
 button.ghost{background:var(--btn2);color:var(--ink)}
+.takeover{display:flex;gap:16px;align-items:center;justify-content:space-between;border-color:var(--amber)}.takeover .note{margin:6px 0 0}.takeover-b{display:flex;flex-wrap:wrap;justify-content:flex-end}.takeover-b form{margin:0}.takeover-b button{margin:4px 0 4px 8px;white-space:nowrap}
+@media (max-width:700px){.takeover{flex-direction:column;align-items:stretch}.takeover-b{justify-content:flex-start}.takeover-b button{margin:8px 8px 0 0}}
 button.ghost:hover{filter:brightness(.95);background:var(--btn2)}
 button:disabled{opacity:.5;cursor:default}
 label{display:block;font-size:12px;font-weight:600;color:var(--mut);margin:6px 0 6px}

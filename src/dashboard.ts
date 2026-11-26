@@ -22,6 +22,7 @@ import { icon, STAGE_COLOR } from "./theme";
 import { resolveThread, type MediaRow, type Resolved } from "./attachments";
 import { actsHtml, messageHtml, previewText, quoteHtml, THREAD_ASSETS } from "./thread_view";
 import { cachedReads } from "./readcache";
+import { heldThreads, lastTakeover, resultText, ROUTING_HELP, takeOver } from "./takeover";
 
 // Marks drafts that are really the owner typing in the inbox, so they don't count as AI messages.
 export const MANUAL_NOTE = "sent by hand from the inbox";
@@ -588,6 +589,20 @@ const settingsBits = (c: Awaited<ReturnType<typeof getConfig>>) => {
 export async function settingsPage(env: Env, saved: boolean): Promise<Response> {
   const c = await getConfig(env);
   const { opt, sec } = settingsBits(c);
+  const now = Date.now();
+  const held = (await heldThreads(env.DB, now).catch(() => [])).length;
+  const last = await lastTakeover(env.DB);
+  const reminder = (await db.getSetting(env.DB, "takeover_reminder")) !== "off";
+  const takeover = sec(
+    "chat",
+    "Conversations from another app",
+    "After moving from Manychat or another tool",
+    `<p class="note">Instagram keeps a conversation with the app that last messaged in it, for up to 24 hours. If someone answers a message your old tool sent, AliChat can't reply until it takes the conversation over. ${ROUTING_HELP}</p>
+  <div class="opt"><div><div class="t">${held ? `${held} conversation${held === 1 ? "" : "s"} waiting` : "Nothing waiting"}</div><div class="d">${
+    last ? `Last run ${new Date(last.at).toISOString().slice(0, 16).replace("T", " ")} UTC: ${esc(resultText(last).replace(/<[^>]+>/g, ""))}` : "Never run."
+  }</div></div><button form="takeover-run">Take over chats</button></div>
+  <div class="opt"><div><div class="t">Remind me on every page</div><div class="d">A banner while any are waiting.</div></div><button form="takeover-remind" class="ghost">${reminder ? "Turn off" : "Turn on"}</button></div>`,
+  );
   return page(
     "Settings",
     `<form id="set" method="post" action="/admin/settings" oninput="document.getElementById('save').textContent='Save'"><input type="hidden" name="section" value="general">
@@ -608,7 +623,10 @@ ${sec(
     "Your link goes out as a short AliChat link, so you can see who opened it. Instagram's link preview is not counted. The message shows the AliChat address instead of the real one.",
   ),
 )}
-</form>`,
+</form>
+${takeover}
+<form id="takeover-run" method="post" action="/admin/takeover"></form>
+<form id="takeover-remind" method="post" action="/admin/takeover/dismiss"><input type="hidden" name="on" value="${reminder ? "" : "1"}"></form>`,
     "admin",
     env,
     { actions: `<button id="save" form="set">${saved ? "Saved" : "Save"}</button>` },
@@ -752,6 +770,17 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
     if (who !== "admin") return forbidden;
     await saveFriends(env, await req.formData(), now);
     return to("/admin/ai");
+  }
+  if (pathname === "/admin/takeover" && req.method === "POST") {
+    if (who !== "admin") return forbidden;
+    await takeOver(env.DB, now);
+    return to("/admin/settings#takeover");
+  }
+  if (pathname === "/admin/takeover/dismiss" && req.method === "POST") {
+    if (who !== "admin") return forbidden;
+    const on = String((await req.formData()).get("on") ?? "") === "1";
+    await db.setSetting(env.DB, "takeover_reminder", on ? "on" : "off");
+    return to(new URL(req.headers.get("Referer") ?? "/admin/settings", req.url).pathname);
   }
   if (pathname === "/admin/settings") {
     if (who !== "admin") return forbidden;

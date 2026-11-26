@@ -292,9 +292,29 @@ export async function graph<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok || body.error) {
     const err = new Error(`instagram ${res.status}${body.error?.code ? ` code ${body.error.code}` : ""}: ${body.error?.message ?? "request failed"}`);
     if (META_RATE_LIMIT.test(err.message)) noteLimited(err.message, Date.now());
+    // A send in a conversation another app holds (Manychat's, or Instagram's own inbox after you reply by hand): ask
+    // for it once and send again. Works once Conversation routing has this app as default + "Take control" (claimThread).
+    const lead = NOT_THREAD_OWNER.test(err.message) && /\/messages$/.test(p) ? recipientOf(init) : null;
+    if (lead && !retried.has(init!)) {
+      retried.add(init!);
+      if ((await claimThread(lead.token, lead.id).catch(() => null))?.taken) return graph<T>(path, init);
+    }
     throw err;
   }
   return body;
+}
+
+// The person a /messages call is for, and its token: what a takeover needs. Comment private replies (recipient
+// comment_id) have no thread to take yet.
+const retried = new WeakSet<RequestInit>();
+function recipientOf(init?: RequestInit): { id: string; token: string } | null {
+  try {
+    const id = (JSON.parse(String(init?.body ?? "")) as { recipient?: { id?: string } }).recipient?.id;
+    const token = new Headers(init?.headers).get("Authorization")?.replace(/^Bearer\s+/i, "");
+    return id && token ? { id, token } : null;
+  } catch {
+    return null;
+  }
 }
 
 // ---------- Meta's allowances ----------

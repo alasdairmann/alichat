@@ -5,6 +5,7 @@ import { automationsBody } from "./admin_flows";
 import * as db from "./db";
 import { fetchAccount, recentMedia, type Media } from "./meta";
 import { hasSession } from "./session";
+import { takeoverBanner } from "./takeover";
 import type { Env } from "./setter";
 import { HEAD, icon, LOGO } from "./theme";
 
@@ -102,6 +103,8 @@ export async function page(active: Section, body: string, who: Role, env: Env, o
     : `<a class="who" href="${who === "admin" ? "/auth/start" : "/admin/profile"}">${meAvatar(null)}<span class="l">${who === "admin" ? "Connect Instagram" : "AliChat"}</span></a>`;
   const key = active.toLowerCase();
   const title = opts.title ?? TITLE[active];
+  // Conversations another app still holds after a switch (src/takeover.ts): asked about on every page until handled.
+  const banner = who === "admin" ? await takeoverBanner(env.DB, Date.now()).catch(() => "") : "";
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)} · AliChat</title>${HEAD}</head><body class="p-${key}">
 <aside class="side" aria-label="Main navigation"><a class="brand" href="/admin/dashboard"><span class="logo" aria-hidden="true">${LOGO}</span><span class="l">AliChat</span></a>
@@ -112,7 +115,7 @@ ${who2}
 <button type="button" class="nv" onclick="flipTheme()" title="Switch between light and dark" aria-label="Switch between light and dark"><span class="th-d">${icon("moon", 24, 1.7)}<span class="l">Dark mode</span></span><span class="th-l">${icon("sun", 24, 1.7)}<span class="l">Light mode</span></span></button></div></aside>
 <main class="m-${key}"><header class="tb"><h1>${esc(title)}</h1><div class="tb-r">${opts.actions ?? ""}<a class="me" href="/admin/profile" aria-label="My Profile">${meAvatar(acct)}</a></div></header>
 <div class="wrap">
-${body}
+${banner}${body}
 </div></main></body></html>`;
   return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
 }

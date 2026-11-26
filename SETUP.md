@@ -87,6 +87,12 @@ Tell the user to, on a computer (the button isn't shown on phones):
 
 If an error shows instead, it names the cause (the redirect URI from Meta step 6, the configuration from step 7, or the tester invite from step 9). They can always get in with the password from `MY-SETUP.md` on the same page, then click **Connect Instagram** at the top left.
 
+Then let AliChat own its conversations. Instagram gives each conversation to one app at a time, and without this AliChat can't answer someone whose conversation another tool (Manychat, say) or Instagram's own inbox touched in the last 24 hours ("not the thread owner"). Tell the user, in Meta Business Suite (business.facebook.com, the business portfolio that owns the Instagram account):
+
+1. **Settings → Integrations → Conversation routing** → click the Instagram account.
+2. **Partner apps** tab → **Manage** next to their AliChat app → turn on **Take control of conversations** → **Save**.
+3. **Routing** tab → **Set up** → pick their AliChat app as the default → **Continue**. Meta shows a warning that routing "may be incompatible with your current messaging setup": that's about other tools that expect to own conversations. If they still run Manychat or another DM tool on this account, skip this step until they've switched it off.
+
 Then run:
 
 ```bash
