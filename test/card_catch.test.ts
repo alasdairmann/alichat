@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeD1 } from "./d1shim";
 
-import { catchForeignCards, judge, RETRY_AFTER_MS } from "../src/card_catch";
+import { catchForeignCards, judge, RETIRE_AFTER_MS, RETRY_AFTER_MS } from "../src/card_catch";
 import * as db from "../src/db";
 import { publish, sanitize } from "../src/graph";
 import { findMissed, kind } from "../src/missed";
@@ -196,6 +196,38 @@ describe("taking the thread from the app that holds it", () => {
     await catchForeignCards(env, holdUntil + 60_000);
     expect(sentTexts()).toEqual(["Where should I email it?"]);
     expect((await status(env))?.status).toBe("started");
+  });
+});
+
+describe("switching itself off", () => {
+  const H = 3600_000;
+  const on = async (env: Env) => db.getSetting(env.DB, "card_catch_flow");
+
+  it("turns off once no other tool's card has arrived for 48 h, and not before", async () => {
+    const env = makeEnv();
+    const id = await automation(env);
+    await thread(env, "old", [["bot", "[attachment]", T], ["lead", "maybe", T + MIN]]);
+    await catchForeignCards(env, T + H); // first look: starts the clock
+    await catchForeignCards(env, T + 30 * H); // the card is only 30 h old
+    expect(await on(env)).toBe(String(id));
+    await catchForeignCards(env, T + H + RETIRE_AFTER_MS); // 48 h on, card 49 h old
+    expect(await on(env)).toBe("");
+    expect(await db.getSetting(env.DB, "card_catch_retired_at")).toBe(String(T + H + RETIRE_AFTER_MS));
+  });
+
+  it("stays on while another tool's cards keep coming; AliChat's own cards don't count", async () => {
+    const env = makeEnv();
+    const id = await automation(env);
+    await catchForeignCards(env, T);
+    const later = T + RETIRE_AFTER_MS + H;
+    await thread(env, "f", [["bot", "[attachment]", later - 2 * H]]); // another tool, 2 h ago
+    await catchForeignCards(env, later);
+    expect(await on(env)).toBe(String(id));
+    await env.DB.prepare(`DELETE FROM messages WHERE subscriber_id = 'f'`).run();
+    await env.DB.prepare(`INSERT INTO messages (subscriber_id, role, text, created_at, mid) VALUES ('g', 'bot', '[attachment]', ?1, 'ours-1')`).bind(later).run();
+    await env.DB.prepare(`INSERT INTO flow_sends (trigger_id, subscriber_id, status, created_at, mid) VALUES (?1, 'g', 'sent', ?2, 'ours-1')`).bind(id, later).run();
+    await catchForeignCards(env, later + H);
+    expect(await on(env)).toBe("");
   });
 });
 

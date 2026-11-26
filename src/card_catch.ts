@@ -3,6 +3,7 @@
 // waits CATCH_WAIT_MIN in case the other tool is still running, then runs the automation in setting
 // `card_catch_flow` as if they had tapped that card's button (startAsTapped). Off while that setting is empty.
 // Every thread is judged once (card_catches); a refused start retries after RETRY_AFTER_MS; only inside 24 h.
+// It turns itself off 48 h after the last card from another tool (retireIfDone).
 
 import * as db from "./db";
 import { logError } from "./health";
@@ -38,9 +39,44 @@ export function judge(msgs: Msg[]): "start" | "no" | null {
 // this long after each failure, then gives up. Still only inside the 24 h window.
 export const RETRY_AFTER_MS = [3600_000, 6 * 3600_000];
 
+// Card catch only matters while another tool is still sending cards. Once none has arrived for RETIRE_AFTER_MS (and
+// it has been on at least that long), nobody can be left mid-way (Instagram's 24 h window has closed on every card),
+// so it switches itself off by clearing `card_catch_flow`, and its every-minute scan stops costing reads. Checked
+// once an hour. Set `card_catch_flow` again to turn it back on.
+export const RETIRE_AFTER_MS = 48 * 3600_000;
+const RETIRE_CHECK_MS = 3600_000;
+
+async function retireIfDone(env: Env, now: number): Promise<boolean> {
+  const checked = Number((await db.getSetting(env.DB, "card_catch_checked_at")) ?? 0);
+  if (now - checked < RETIRE_CHECK_MS) return false;
+  await db.setSetting(env.DB, "card_catch_checked_at", String(now));
+  const since = Number((await db.getSetting(env.DB, "card_catch_since")) ?? 0);
+  if (!since) {
+    await db.setSetting(env.DB, "card_catch_since", String(now)); // first look since it was switched on
+    return false;
+  }
+  if (now - since < RETIRE_AFTER_MS) return false;
+  // Another tool's card: an [attachment] from the account that AliChat didn't send (no flow_sends row with its mid).
+  const recent = await env.DB.prepare(
+    `SELECT 1 FROM messages m WHERE m.created_at > ?1 AND m.role = 'bot' AND m.text = '[attachment]'
+       AND (m.mid IS NULL OR NOT EXISTS (SELECT 1 FROM flow_sends s WHERE s.mid = m.mid)) LIMIT 1`,
+  )
+    .bind(now - RETIRE_AFTER_MS)
+    .first();
+  if (recent) return false;
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE settings SET value = '' WHERE key = 'card_catch_flow'`),
+    env.DB.prepare(`DELETE FROM settings WHERE key IN ('card_catch_since', 'card_catch_checked_at')`),
+    env.DB.prepare(`INSERT INTO settings (key, value) VALUES ('card_catch_retired_at', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(now)),
+  ]);
+  console.log("card catch: no other tool's card for 48 h, switched off");
+  return true;
+}
+
 export async function catchForeignCards(env: Env, now: number): Promise<void> {
   const flow = Number(await db.getSetting(env.DB, "card_catch_flow"));
   if (!flow) return;
+  if (await retireIfDone(env, now)) return;
   const wait = Number((await db.getSetting(env.DB, "card_catch_wait_min")) ?? CATCH_WAIT_MIN) * 60_000;
   const { results: fresh } = await env.DB.prepare(
     `SELECT l.subscriber_id FROM leads l
