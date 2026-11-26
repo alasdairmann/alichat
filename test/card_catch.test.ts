@@ -17,14 +17,25 @@ function makeEnv(): Env {
 
 let calls: { url: string; body: any }[] = [];
 let owner = true; // false = Instagram says another app holds the thread
+let takeAllowed = false; // true = Meta hands the thread over on take_thread_control
+let holdUntil = 0; // ms the other app's hold runs out, as GET thread_owner reports it (0 = no expiry given)
 beforeEach(() => {
   calls = [];
   owner = true;
+  takeAllowed = false;
+  holdUntil = 0;
   let mid = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (url.includes("/take_thread_control")) {
+        calls.push({ url, body });
+        if (!takeAllowed) return Response.json({ error: { message: "(#10) Conversation routing not enabled for IG account to use this feature", code: 10 } }, { status: 400 });
+        owner = true;
+        return Response.json({ success: true });
+      }
+      if (url.includes("/thread_owner")) return Response.json({ data: [{ thread_owner: holdUntil ? { expiration: holdUntil / 1000 } : {} }] });
       if (url.endsWith("/me/messages") && !owner)
         return Response.json({ error: { message: "(#100) The action is invalid as it's not the thread owner.", code: 100 } }, { status: 400 });
       calls.push({ url, body }); // only what went through
@@ -154,6 +165,37 @@ describe("retrying a start Instagram refused", () => {
     expect(sentTexts()).toEqual(["Where should I email it?"]);
     expect((await status(env))?.status).toBe("started");
     expect((await env.DB.prepare(`SELECT status FROM card_catches WHERE subscriber_id = 'h'`).first<{ status: string }>())?.status).toBe("skipped");
+  });
+});
+
+describe("taking the thread from the app that holds it", () => {
+  const status = async (env: Env) =>
+    env.DB.prepare(`SELECT status, attempts, retry_at FROM card_catches WHERE subscriber_id = ?1`).bind(LEAD).first<{ status: string; attempts: number; retry_at: number | null }>();
+
+  it("asks Meta for the thread and sends straight away when it's handed over", async () => {
+    const env = makeEnv();
+    await automation(env);
+    await thread(env, LEAD, [["bot", "[attachment]", T], ["lead", "yes!", T + MIN]]);
+    owner = false;
+    takeAllowed = true;
+    await catchForeignCards(env, T + 5 * MIN);
+    expect(calls.some((c) => c.url.includes("/take_thread_control") && c.body?.recipient?.id === LEAD)).toBe(true);
+    expect(sentTexts()).toEqual(["Where should I email it?"]);
+    expect((await status(env))?.status).toBe("started");
+  });
+
+  it("when Meta won't hand it over, comes back a minute after the other app's hold runs out", async () => {
+    const env = makeEnv();
+    await automation(env);
+    await thread(env, LEAD, [["bot", "[attachment]", T], ["lead", "yes!", T + MIN]]);
+    owner = false;
+    holdUntil = T + 30 * MIN; // the other app's hold (24 h after its last send) runs out sooner than the 1 h retry
+    await catchForeignCards(env, T + 5 * MIN);
+    expect(await status(env)).toEqual({ status: "failed", attempts: 1, retry_at: holdUntil + 60_000 });
+    owner = true; // the hold ran out
+    await catchForeignCards(env, holdUntil + 60_000);
+    expect(sentTexts()).toEqual(["Where should I email it?"]);
+    expect((await status(env))?.status).toBe("started");
   });
 });
 

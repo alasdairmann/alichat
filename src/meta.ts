@@ -443,6 +443,40 @@ export async function recentStories(token: string): Promise<Story[]> {
   return (await graph<{ data: Story[] }>(`/me/stories?${q}`, { headers: { Authorization: `Bearer ${token}` } })).data;
 }
 
+// ---------- Thread control ----------
+// Instagram gives each conversation to one app at a time. A thread another tool started (Manychat's comment card, say)
+// stays that app's for 24 hours after its last send, and our sends in it fail "(#100) ... not the thread owner".
+// claimThread asks Meta to hand it over (allowed once the account's Conversation routing has a default app and gives
+// this app "Take control of conversations": Business Suite → Settings → Integrations → Conversation routing). If Meta
+// says no, it reads when the other app's hold runs out, so the caller can try again then instead of guessing.
+// Checked 26 Nov 2026: GET /<ig id>/thread_owner works with our token and returns the expiry; take_thread_control
+// answers "(#10) Conversation routing not enabled" (subcode 2534090) until a default routing app is set.
+export const NOT_THREAD_OWNER = /not the thread owner/i;
+
+export async function threadOwnerExpiry(token: string, leadId: string): Promise<number | null> {
+  const q = new URLSearchParams({ recipient: leadId });
+  const r = await graph<{ data?: { thread_owner?: { app_id?: string; expiration?: number } }[] }>(`/me/thread_owner?${q}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const exp = r.data?.[0]?.thread_owner?.expiration;
+  return exp ? exp * 1000 : null;
+}
+
+export async function claimThread(token: string, leadId: string): Promise<{ taken: boolean; freeAt: number | null; error?: string }> {
+  try {
+    await graph("/me/take_thread_control", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ recipient: { id: leadId }, metadata: "alichat" }),
+    });
+    return { taken: true, freeAt: null };
+  } catch (e) {
+    if (SUBREQUEST_LIMIT.test(String(e))) throw e;
+    const freeAt = await threadOwnerExpiry(token, leadId).catch(() => null);
+    return { taken: false, freeAt, error: String(e) };
+  }
+}
+
 // Cloudflare's per-run cap on outside requests (50 a run on the free plan, 1,000 on Workers Paid).
 export const SUBREQUEST_LIMIT = /too many subrequests/i;
 

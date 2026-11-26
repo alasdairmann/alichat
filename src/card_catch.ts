@@ -7,11 +7,14 @@
 import * as db from "./db";
 import { logError } from "./health";
 import { NOT_A_YES, startAsTapped } from "./flows";
+import { claimThread, NOT_THREAD_OWNER } from "./meta";
 import type { Env } from "./setter";
 
 export const CATCH_WAIT_MIN = 3; // long enough for the other tool to answer first, if it's still on
 const WINDOW_MS = 23 * 3600_000; // a bot may only send within 24 h of their last message; keep an hour spare
 const PER_RUN = 5; // each start is a few outside requests; the cron minute shares 50
+const FREE_GRACE_MS = 60_000; // after the other app's hold on a thread runs out, wait this long before trying again
+const MAX_TRIES = 5; // retries timed to a hold running out; the 24 h window bounds them anyway
 
 interface Msg {
   role: string;
@@ -60,13 +63,25 @@ export async function catchForeignCards(env: Env, now: number): Promise<void> {
   const thread = async (lead: string) =>
     judge((await env.DB.prepare(`SELECT role, text, mid FROM messages WHERE subscriber_id = ?1 ORDER BY id LIMIT 40`).bind(lead).all<Msg>()).results);
   const start = async (lead: string, attempts: number) => {
-    const ok = await startAsTapped(env, token, flow, lead, now).catch(async (e) => {
+    // Another app still holds the thread: ask Meta for it and go again at once, or else note when its hold runs out
+    // (24 h after its last send) and come back a minute after that, rather than at a guessed 1 h / 6 h.
+    let freeAt: number | null = null;
+    const run = () => startAsTapped(env, token, flow, lead, now);
+    const fail = async (e: unknown) => {
       await logError(env.DB, "card catch", `${lead} (try ${attempts})`, e, now);
       return false;
+    };
+    const ok = await run().catch(async (e) => {
+      if (!NOT_THREAD_OWNER.test(String(e))) return fail(e);
+      const claim = await claimThread(token, lead).catch(() => null);
+      if (claim?.taken) return run().catch(fail);
+      freeAt = claim?.freeAt ?? null;
+      return fail(e);
     });
     const next = RETRY_AFTER_MS[attempts - 1];
+    const retryAt = ok ? null : freeAt !== null && freeAt > now && attempts <= MAX_TRIES ? freeAt + FREE_GRACE_MS : next ? now + next : null;
     await env.DB.prepare(`UPDATE card_catches SET status = ?2, attempts = ?3, retry_at = ?4 WHERE subscriber_id = ?1`)
-      .bind(lead, ok ? "started" : next ? "failed" : "gave_up", attempts, ok || !next ? null : now + next)
+      .bind(lead, ok ? "started" : retryAt ? "failed" : "gave_up", attempts, retryAt)
       .run();
   };
   let started = 0;
