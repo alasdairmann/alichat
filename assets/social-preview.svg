@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <rect width="1280" height="640" fill="#f4f4f5"/>
+  <g transform="translate(190 170) scale(3)">
+    <rect width="100" height="100" rx="24" fill="#fff" stroke="#e4e4e7" stroke-width="0.8"/>
+    <path fill="#111" d="M18 22H58C78 22 85 33 82 50C79 65 73 74 68 80H49C55 68 60 57 62 47C63.5 39 59 35 53 40C48 44 45 49 42 55V80H18Z"/>
+    <path fill="#111" d="M40 56H60.5L58 64.5H40Z"/>
+  </g>
+  <text x="560" y="330" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="700" font-size="120" fill="#111">AliChat</text>
+  <text x="564" y="400" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="38" fill="#52525b">Instagram DM automation you own</text>
+</svg>
