@@ -44,7 +44,7 @@ async function setup(env: Env, opts: { flowSend?: boolean } = {}) {
   await db.setSetting(env.DB, "reply_picker", JSON.stringify({ replies: [{ automation: 7, when: "they can't see the positions" }, { automation: 8, when: "they ask where the Discord is" }], react_thanks: true }));
   await db.recordInbound(env.DB, { subscriber_id: LEAD, username: "someone", first_name: null, text: "portfolio", mid: "m0" }, NOW - 3600_000);
   if (opts.flowSend !== false)
-    await env.DB.prepare(`INSERT INTO flow_sends (trigger_id, step_id, subscriber_id, status, created_at) VALUES (1, 'dm3', ?1, 'sent', ?2)`).bind(LEAD, NOW - 3000_000).run();
+    await env.DB.prepare(`INSERT INTO flow_sends (trigger_id, step_id, subscriber_id, status, mid, created_at) VALUES (1, 'dm3', ?1, 'sent', 'b1', ?2)`).bind(LEAD, NOW - 3000_000).run();
   await env.DB.prepare(`INSERT INTO messages (subscriber_id, role, text, created_at, mid) VALUES (?1, 'bot', 'here''s the link', ?2, 'b1')`).bind(LEAD, NOW - 3000_000).run();
   await db.recordInbound(env.DB, { subscriber_id: LEAD, username: "someone", first_name: null, text: "I can't see the stocks", mid: "m1" }, NOW);
 }
@@ -106,6 +106,14 @@ describe("reply picker", () => {
     await setup(answered);
     await answered.DB.prepare(`INSERT INTO messages (subscriber_id, role, text, created_at, mid) VALUES (?1, 'bot', 'hey!', ?2, 'b2')`).bind(LEAD, NOW + 1).run();
     expect(await eligible(answered, LEAD, "m1", NOW)).toBeNull();
+
+    // you typed a DM by hand after the automation, and they answered that: a normal chat
+    const handChat = makeEnv();
+    await setup(handChat);
+    await handChat.DB.prepare(`DELETE FROM messages WHERE mid = 'm1'`).run();
+    await handChat.DB.prepare(`INSERT INTO messages (subscriber_id, role, text, created_at, mid) VALUES (?1, 'bot', 'haha how have you been', ?2, 'h1')`).bind(LEAD, NOW - 60_000).run();
+    await db.recordInbound(handChat.DB, { subscriber_id: LEAD, username: "someone", first_name: null, text: "good thanks!", mid: "m1" }, NOW);
+    expect(await eligible(handChat, LEAD, "m1", NOW)).toBeNull();
 
     const friend = makeEnv();
     await setup(friend);

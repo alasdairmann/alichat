@@ -1,4 +1,4 @@
-// Reply picker: when someone writes back after an automation has finished ("I can't see the positions", "where's
+// Reply picker: when someone answers an automation's message after the automation has finished ("I can't see the positions", "where's
 // the Discord?", "thanks!"), Claude Sonnet reads the thread and picks one of the owner's ready-made replies, each an
 // ordinary automation (so its wording and buttons are edited in the console like any other). It never writes text of
 // its own: it can only start one of those automations, put a ❤️ on a thank-you, or leave the message for the owner
@@ -20,7 +20,7 @@ import { meter } from "./usage";
 
 export const PICKER_MODEL = "claude-sonnet-5-5";
 const BURST_MS = 8_000; // let "no" + "I can't see it" land as one message before reading the thread
-const RECENT_AUTOMATION_MS = 7 * 24 * 3600_000; // only people an automation messaged this week
+const RECENT_AUTOMATION_MS = 7 * 24 * 3600_000; // the automation message they're replying to is at most this old
 const PER_DAY = 1; // ready-made replies per person per 24 h, so two bots never talk in circles
 const HISTORY = 16;
 
@@ -92,7 +92,7 @@ async function ask(env: Env, system: string, user: string, lead: string | null, 
   return (JSON.parse(text) as { choice: string }).choice;
 }
 
-// Who the picker may answer right now: an automation messaged them this week, nothing has answered their newest
+// Who the picker may answer right now: they're replying to an automation's message from this week, nothing has answered their newest
 // message yet (no bot line after it), no automation is waiting on them, the AI setter isn't on for them, they're not a
 // friend, and they haven't had a ready-made reply in the last 24 h.
 export async function eligible(env: Env, leadId: string, mid: string, now: number): Promise<Msg[] | null> {
@@ -100,8 +100,6 @@ export async function eligible(env: Env, leadId: string, mid: string, now: numbe
   if (!lead || lead.status !== "active" || leadId.startsWith("g:") || (await db.isFriend(env.DB, lead))) return null;
   if (env.AUTOPILOT === "true" || (lead as { ai_on?: number }).ai_on === 1) return null;
   const d = env.DB;
-  const recent = await d.prepare(`SELECT 1 FROM flow_sends WHERE subscriber_id = ?1 AND status = 'sent' AND created_at > ?2 LIMIT 1`).bind(leadId, now - RECENT_AUTOMATION_MS).first();
-  if (!recent) return null;
   if (await d.prepare(`SELECT 1 FROM flow_waits WHERE subscriber_id = ?1 AND status = 'waiting' LIMIT 1`).bind(leadId).first()) return null;
   const today = await d.prepare(`SELECT COUNT(*) n FROM reply_picks WHERE subscriber_id = ?1 AND choice != 'none' AND created_at > ?2`).bind(leadId, now - 24 * 3600_000).first<{ n: number }>();
   if ((today?.n ?? 0) >= PER_DAY) return null;
@@ -109,7 +107,12 @@ export async function eligible(env: Env, leadId: string, mid: string, now: numbe
   const msgs = results.reverse();
   const last = msgs[msgs.length - 1];
   if (!last || last.role !== "lead" || last.mid !== mid) return null; // answered already, or they wrote again since
-  return msgs;
+  // What they're replying to must be an automation's message: the last line from the account before their newest
+  // message(s). A DM you typed by hand (or one from another tool) means this is a normal chat, and it's left alone.
+  const before = [...msgs].reverse().find((m) => m.role === "bot");
+  if (!before?.mid) return null;
+  const fromAutomation = await d.prepare(`SELECT 1 FROM flow_sends WHERE mid = ?1 AND subscriber_id = ?2 AND status = 'sent' AND created_at > ?3`).bind(before.mid, leadId, now - RECENT_AUTOMATION_MS).first();
+  return fromAutomation ? msgs : null;
 }
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
