@@ -8,6 +8,7 @@ import * as db from "./db";
 import { alert } from "./health";
 import { graph } from "./meta";
 import { metaBusy } from "./metausage";
+import { commentAsks } from "./picker";
 import type { Env } from "./setter";
 
 // When: one run an hour. Watched = posts with a live comment automation, plus the newest 10 when an "any post"
@@ -127,7 +128,7 @@ export async function syncComments(env: Env, now: number): Promise<number> {
         if (!c.from?.id || !c.text || c.from.id === me) continue; // our own public replies
         const seen = await env.DB.prepare(`SELECT 1 FROM comments WHERE comment_id = ?1`).bind(c.id).first();
         if (seen) continue;
-        await handleComment(env.DB, token, env.LINK, { comment_id: c.id, lead_id: c.from.id, username: c.from.username ?? null, media_id: w.media_id, text: c.text }, now);
+        await handleComment(env.DB, token, env.LINK, { comment_id: c.id, lead_id: c.from.id, username: c.from.username ?? null, media_id: w.media_id, text: c.text }, now, (text, t) => commentAsks(env, text, t.name ?? "", t.keyword));
         found++;
       }
       url = !older && res.paging?.next ? res.paging.next.replace(/^https:\/\/graph\.facebook\.com\/v[\d.]+/, "") : null;

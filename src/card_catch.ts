@@ -3,7 +3,7 @@
 // waits CATCH_WAIT_MIN in case the other tool is still running, then runs the automation in setting
 // `card_catch_flow` as if they had tapped that card's button (startAsTapped). Off while that setting is empty.
 // Every thread is judged once (card_catches); a refused start retries after RETRY_AFTER_MS; only inside 24 h.
-// It turns itself off 48 h after the last card from another tool (retireIfDone).
+// It turns itself off 21 days after the last card from another tool (retireIfDone).
 
 import * as db from "./db";
 import { logError } from "./health";
@@ -28,7 +28,10 @@ interface Msg {
 // The caller only passes threads with no AliChat send in them (our own cards are handleTypedTap's job).
 export function judge(msgs: Msg[]): "start" | "no" | null {
   const firstLead = msgs.findIndex((m) => m.role === "lead");
-  if (firstLead < 1) return null; // the thread didn't open with a message from the account
+  // A thread that opens with a button tap is a reply to a card we never saw (it went out before the history import,
+  // or the import missed it): a tap can only come from the account's own card, and the caller has already ruled ours out.
+  const tapFirst = firstLead === 0 && msgs[0].text.startsWith("[tapped]");
+  if (firstLead < 1 && !tapFirst) return null; // the thread didn't open with a message from the account
   // Only another tool's card counts: a template echoes as a bare "[attachment]". A DM you opened by hand (a photo,
   // a shared reel, any typed text) has its own label, and catching it would push the automation into a friend chat.
   if (msgs.slice(0, firstLead).some((m) => m.text !== "[attachment]")) return null;
@@ -42,11 +45,11 @@ export function judge(msgs: Msg[]): "start" | "no" | null {
 // this long after each failure, then gives up. Still only inside the 24 h window.
 export const RETRY_AFTER_MS = [3600_000, 6 * 3600_000];
 
-// Card catch only matters while another tool is still sending cards. Once none has arrived for RETIRE_AFTER_MS (and
-// it has been on at least that long), nobody can be left mid-way (Instagram's 24 h window has closed on every card),
-// so it switches itself off by clearing `card_catch_flow`, and its every-minute scan stops costing reads. Checked
+// Card catch only matters while another tool's cards are still being answered. A tap reopens Instagram's 24 h window,
+// and people tap cards weeks late (Manychat's: up to 19 days), so it waits RETIRE_AFTER_MS after the last card (and
+// at least that long since it was switched on) before it switches itself off by clearing `card_catch_flow`, and its every-minute scan stops costing reads. Checked
 // once an hour. Set `card_catch_flow` again to turn it back on.
-export const RETIRE_AFTER_MS = 48 * 3600_000;
+export const RETIRE_AFTER_MS = 21 * 24 * 3600_000;
 const RETIRE_CHECK_MS = 3600_000;
 
 async function retireIfDone(env: Env, now: number): Promise<boolean> {
@@ -72,7 +75,7 @@ async function retireIfDone(env: Env, now: number): Promise<boolean> {
     env.DB.prepare(`DELETE FROM settings WHERE key IN ('card_catch_since', 'card_catch_checked_at')`),
     env.DB.prepare(`INSERT INTO settings (key, value) VALUES ('card_catch_retired_at', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(now)),
   ]);
-  console.log("card catch: no other tool's card for 48 h, switched off");
+  console.log("card catch: no other tool's card for 21 days, switched off");
   return true;
 }
 

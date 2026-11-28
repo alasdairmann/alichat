@@ -6,6 +6,7 @@ import * as db from "./db";
 import { logError } from "./health";
 import { enrichText, pendingMedia, senses } from "./media";
 import { senderAction, type MetaEvent } from "./meta";
+import { pickReply } from "./picker";
 import { draftFor, sendable, sendDraft, type Env } from "./setter";
 
 // Long enough for "hey" + "saw ur reel" to land as one burst, short enough to stay inside 30s with the model call.
@@ -56,6 +57,7 @@ export async function afterInbound(env: Env, ev: MetaEvent): Promise<void> {
     await enrichInbound(env, ev);
     const one = env.AUTOPILOT !== "true" && (await env.DB.prepare(`SELECT ai_on FROM leads WHERE subscriber_id = ?1`).bind(ev.lead_id).first<{ ai_on: number }>())?.ai_on === 1;
     if (env.AUTOPILOT === "true" || one) await replySoon(env, ev.lead_id, ev.mid);
+    else await pickReply(env, ev.lead_id, ev.mid); // the AI isn't answering: maybe one of the ready-made replies fits
   } catch (e) {
     await logError(env.DB, "fast reply", ev.lead_id, e);
   }

@@ -72,9 +72,13 @@ export async function nextPostIfDue(env: { DB: D1Database }, token: string | nul
 
 const words = (s: string) => ` ${s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
 
-// Comma-separated keywords: any one of them matching is enough.
-export function matches(keyword: string, comment: string): boolean {
+// Comma-separated keywords: any one of them matching is enough. With maxWords (setting `keyword_max_words`, 0 = no
+// limit), a message longer than that many words never matches a keyword: "portfolio pls" asks for it, "gonna watch
+// his portfolio crash" doesn't. Emoji and punctuation don't count as words. `*` ignores the limit.
+export function matches(keyword: string, comment: string, maxWords = 0): boolean {
+  const long = maxWords > 0 && words(comment).trim().split(" ").length > maxWords;
   return keyword.split(",").some((k) => {
+    if (long && k.trim() !== "*") return false;
     if (k.trim() === "*") return true;
     const kw = words(k);
     return kw.trim() !== "" && words(comment).includes(kw);
@@ -82,12 +86,22 @@ export function matches(keyword: string, comment: string): boolean {
 }
 
 // Post-specific triggers win over account-wide ones; oldest first within each.
-export async function findTrigger(db: D1Database, c: MetaComment): Promise<Trigger | null> {
+// asks: for a comment over keyword_max_words that has the keyword in it, whether it's asking for the automation
+// (src/picker.ts commentAsks). Without it, a long comment never matches.
+export async function findTrigger(db: D1Database, c: MetaComment, asks?: (text: string, t: Trigger) => Promise<boolean>): Promise<Trigger | null> {
   const { results } = await db
     .prepare(`SELECT * FROM triggers WHERE enabled = 1 AND deleted_at IS NULL AND source = 'comment' AND (media_id IS NULL OR media_id = ?1) ORDER BY media_id IS NULL, id`)
     .bind(c.media_id)
     .all<Trigger>();
-  return results.find((t) => matches(t.keyword, c.text)) ?? null;
+  const max = await keywordMaxWords(db);
+  const hit = results.find((t) => matches(t.keyword, c.text, max));
+  if (hit || !max || !asks) return hit ?? null;
+  const long = results.find((t) => t.keyword.trim() !== "*" && matches(t.keyword, c.text));
+  return long && (await asks(c.text, long)) ? long : null;
+}
+
+export async function keywordMaxWords(db: D1Database): Promise<number> {
+  return Number((await getSetting(db, "keyword_max_words")) ?? 0) || 0;
 }
 
 const pick = (lines: string, rand = Math.random()) => {
@@ -108,7 +122,7 @@ const RETRYABLE = /rate|limit|too many|temporar|try again|timeout|timed out|netw
 const sentLastHour = async (db: D1Database, now: number) =>
   (await db.prepare(`SELECT COUNT(*) n FROM comments WHERE sent_at > ?1`).bind(now - HOUR).first<{ n: number }>())?.n ?? 0;
 
-export async function handleComment(db: D1Database, token: string | null, ownerLink: string, c: MetaComment, now: number): Promise<void> {
+export async function handleComment(db: D1Database, token: string | null, ownerLink: string, c: MetaComment, now: number, asks?: (text: string, t: Trigger) => Promise<boolean>): Promise<void> {
   const ins = await db
     .prepare(
       `INSERT OR IGNORE INTO comments (comment_id, subscriber_id, username, media_id, text, status, created_at)
@@ -118,7 +132,7 @@ export async function handleComment(db: D1Database, token: string | null, ownerL
     .run();
   if (!ins.meta.changes) return; // webhook retry, or the backfill already saw it
   await lockNextPost(db, token, now, c.media_id).catch((e) => logError(db, "next post lock", c.media_id, e, now));
-  const trigger = await findTrigger(db, c);
+  const trigger = await findTrigger(db, c, asks);
   if (!trigger) return;
   if ((await sentLastHour(db, now)) >= HOURLY_BUDGET) {
     await db.prepare(`UPDATE comments SET status = 'queued', trigger_id = ?2, retry_at = ?3 WHERE comment_id = ?1`).bind(c.comment_id, trigger.id, now).run();

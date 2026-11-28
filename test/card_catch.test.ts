@@ -93,6 +93,9 @@ describe("judging a thread", () => {
     expect(judge([m("lead", "hey"), m("bot", "hi")])).toBeNull();
     expect(judge([m("bot", "[attachment]"), m("lead", "yes"), m("bot", "here you go")])).toBeNull();
     expect(judge([m("bot", "[attachment]")])).toBeNull();
+    expect(judge([m("lead", "[tapped] Send it")])).toBe("start"); // card sent before the history import
+    expect(judge([m("lead", "[tapped] No thanks")])).toBe("no");
+    expect(judge([m("lead", "Send it")])).toBeNull(); // typed, no card in sight: could be anything
     // A thread you opened by hand is a conversation, not a card (a photo and a typed line, then a casual reply).
     expect(judge([m("bot", "[image]"), m("bot", "saw this, thought of you"), m("lead", "haha"), m("lead", "nice one")])).toBeNull();
     expect(judge([m("bot", "hey man"), m("lead", "yes")])).toBeNull();
@@ -207,14 +210,14 @@ describe("switching itself off", () => {
   const H = 3600_000;
   const on = async (env: Env) => db.getSetting(env.DB, "card_catch_flow");
 
-  it("turns off once no other tool's card has arrived for 48 h, and not before", async () => {
+  it("turns off once no other tool's card has arrived for RETIRE_AFTER_MS, and not before", async () => {
     const env = makeEnv();
     const id = await automation(env);
     await thread(env, "old", [["bot", "[attachment]", T], ["lead", "maybe", T + MIN]]);
     await catchForeignCards(env, T + H); // first look: starts the clock
     await catchForeignCards(env, T + 30 * H); // the card is only 30 h old
     expect(await on(env)).toBe(String(id));
-    await catchForeignCards(env, T + H + RETIRE_AFTER_MS); // 48 h on, card 49 h old
+    await catchForeignCards(env, T + H + RETIRE_AFTER_MS); // RETIRE_AFTER_MS on, card an hour older
     expect(await on(env)).toBe("");
     expect(await db.getSetting(env.DB, "card_catch_retired_at")).toBe(String(T + H + RETIRE_AFTER_MS));
   });

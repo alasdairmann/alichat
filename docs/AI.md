@@ -52,6 +52,10 @@ Open **AI** in the console and turn **AI replies** on. From then on it answers e
 - **Telling people it's an AI:** some places require it (California's bot law covers sales bots). Set `DISCLOSE` to `true` in `src/autonomy.ts` and the first AI reply in each conversation says so.
 - **Turning it off:** the same switch. Automations keep running and you reply from the Inbox.
 
+## Ready-made replies (no AI setter needed)
+
+If you'd rather not let the AI write messages, the reply picker only chooses between replies you wrote yourself. Make each reply as an automation with no trigger (put them in an "Auto-replies" folder), then tell Claude Code which one answers what, for example "automation 4 is for people who can't see the post". When someone writes back after one of your automations, Claude Sonnet reads the chat and sends the reply that fits, puts a ❤️ on a thank-you, or leaves it for you on the Missed page. It never makes up text, and it sends at most one reply per person a day. It needs an Anthropic API key, and each message it reads costs a fraction of a cent.
+
 ## Link tracking
 
 Turn on **link tracking** in Settings so clicks on your link are counted per person.

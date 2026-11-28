@@ -7,7 +7,7 @@
 // something the flow didn't answer.
 
 import { markOutgoing } from "./autonomy";
-import { matches, type Trigger } from "./comments";
+import { keywordMaxWords, matches, type Trigger } from "./comments";
 import * as db from "./db";
 import { logError } from "./health";
 import { findByName, loadGraph, publish, type ActionItem, type AskEmailData, type Bubble, type Graph, type MessageData, type Node, type QuickReply, type Rule, type Variant } from "./graph";
@@ -617,13 +617,14 @@ export async function handleInboundFlow(env: Env, token: string, ev: MetaEvent, 
   const { results } = await env.DB.prepare(`SELECT * FROM triggers WHERE enabled = 1 AND deleted_at IS NULL AND source IN (SELECT value FROM json_each(?1)) ORDER BY id`)
     .bind(JSON.stringify(sources))
     .all<Trigger>();
+  const max = await keywordMaxWords(env.DB);
   const found = sources
     .flatMap((s) =>
       results
         .filter((t) => t.source === s && (s !== "story" || !t.media_id || t.media_id === sig?.storyId))
         .sort((a, b) => Number(!a.media_id) - Number(!b.media_id)),
     )
-    .find((t) => t.source === "mention" || matches(t.keyword, text));
+    .find((t) => t.source === "mention" || matches(t.keyword, text, max));
   if (found) return startFlow(env, token, found.id, ev.lead_id, now, text);
   if (!isNew) return false;
   const welcome = await env.DB.prepare(`SELECT id FROM triggers WHERE enabled = 1 AND deleted_at IS NULL AND source = 'welcome' ORDER BY id LIMIT 1`).first<{ id: number }>();

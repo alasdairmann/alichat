@@ -249,6 +249,11 @@ describe("comment-to-DM", () => {
     expect(matches("ai guide", "send the AI-guide 🙏")).toBe(true);
     expect(matches("*", "anything")).toBe(true);
     expect(matches("  ", "anything")).toBe(false);
+    expect(matches("portfolio", "Portfolio 🔥🙌", 4)).toBe(true);
+    expect(matches("portfolio", "send me ur portfolio", 4)).toBe(true);
+    expect(matches("portfolio", "No I don't want to see your portfolio…", 4)).toBe(false);
+    expect(matches("portfolio", "gonna keep following to watch his portfolio crash", 0)).toBe(true);
+    expect(matches("*", "a long message about anything at all", 4)).toBe(true);
   });
 
   it("DMs the commenter once, replies publicly, and hands the thread to the setter only after they answer", async () => {

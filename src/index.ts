@@ -1,4 +1,5 @@
 import { IG_HANDLE, ORIGIN } from "./brand";
+import { commentAsks } from "./picker";
 import { clearCookie, isPhone, loginPage, ownerId, sessionCookie } from "./session";
 import { handleEcho } from "./autonomy";
 import { afterInbound } from "./fastpath";
@@ -42,7 +43,7 @@ async function handleMeta(req: Request, env: Env, ctx: ExecutionContext): Promis
   await webhookSeen(env.DB, Date.now()); // so a silent webhook can be noticed (src/health.ts)
   const token = await getSetting(env.DB, "ig_token");
   const payload = JSON.parse(raw);
-  for (const c of parseComments(payload)) await handleComment(env.DB, token, env.LINK, c, Date.now());
+  for (const c of parseComments(payload)) await handleComment(env.DB, token, env.LINK, c, Date.now(), (text, t) => commentAsks(env, text, t.name ?? "", t.keyword));
   const signals = flowSignals(payload);
   const touched = new Set<string>();
   for (const ev of parseWebhook(payload)) {

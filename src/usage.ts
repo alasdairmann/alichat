@@ -2,7 +2,11 @@
 import type Anthropic from "@anthropic-ai/sdk";
 
 // $ per million tokens: input, output, 5-minute cache write, cache read. Server-side fallbacks can answer from an older Opus.
-const PRICES: Record<string, [number, number, number, number]> = { "claude-opus-5-5": [4, 20, 5, 0.2] };
+const PRICES: Record<string, [number, number, number, number]> = {
+  "claude-opus-5-5": [4, 20, 5, 0.2],
+  "claude-sonnet-5-5": [2, 10, 2.5, 0.1], // reply picker (src/picker.ts)
+  "claude-sonnet-5": [2, 10, 2.5, 0.2],
+};
 const OLDER_OPUS: [number, number, number, number] = [5, 25, 6.25, 0.5];
 
 type Usage = Pick<Anthropic.Beta.BetaUsage, "input_tokens" | "output_tokens" | "cache_creation_input_tokens" | "cache_read_input_tokens">;
@@ -15,7 +19,7 @@ export function costMicros(model: string, u: Usage): number {
 
 export type Meter = (response: Pick<Anthropic.Beta.BetaMessage, "model" | "usage">) => Promise<void>;
 
-// kind: reply | follow_up | learn | image. A failed insert never costs the lead their reply.
+// kind: reply | follow_up | learn | image | pick | comment_check. A failed insert never costs the lead their reply.
 export const meter =
   (d1: D1Database, kind: string, lead: string | null = null): Meter =>
   async ({ model, usage: u }) => {
