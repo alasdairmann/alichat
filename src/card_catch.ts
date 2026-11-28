@@ -29,6 +29,9 @@ interface Msg {
 export function judge(msgs: Msg[]): "start" | "no" | null {
   const firstLead = msgs.findIndex((m) => m.role === "lead");
   if (firstLead < 1) return null; // the thread didn't open with a message from the account
+  // Only another tool's card counts: a template echoes as a bare "[attachment]". A DM you opened by hand (a photo,
+  // a shared reel, any typed text) has its own label, and catching it would push the automation into a friend chat.
+  if (msgs.slice(0, firstLead).some((m) => m.text !== "[attachment]")) return null;
   if (msgs.slice(firstLead).some((m) => m.role !== "lead")) return null; // someone already answered them
   const reply = msgs[firstLead].text.replace(/^\[tapped\]\s*/, "").trim();
   if (!reply || reply.length > 300) return null;

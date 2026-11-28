@@ -93,6 +93,10 @@ describe("judging a thread", () => {
     expect(judge([m("lead", "hey"), m("bot", "hi")])).toBeNull();
     expect(judge([m("bot", "[attachment]"), m("lead", "yes"), m("bot", "here you go")])).toBeNull();
     expect(judge([m("bot", "[attachment]")])).toBeNull();
+    // A thread you opened by hand is a conversation, not a card (a photo and a typed line, then a casual reply).
+    expect(judge([m("bot", "[image]"), m("bot", "saw this, thought of you"), m("lead", "haha"), m("lead", "nice one")])).toBeNull();
+    expect(judge([m("bot", "hey man"), m("lead", "yes")])).toBeNull();
+    expect(judge([m("bot", "[shared a reel]"), m("lead", "haha yes")])).toBeNull();
   });
 });
 
