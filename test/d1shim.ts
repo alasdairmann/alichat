@@ -16,40 +16,48 @@ function plain(sql: string, params: unknown[]): [string, unknown[]] {
   return [text, out];
 }
 
+// Every statement as it runs (SQL with plain "?" and its values): test/read_budget.test.ts replays them to count rows read.
+export type SqlLog = (sql: string, params: unknown[]) => void;
+
 class Stmt {
   private sql: string;
   private params: unknown[];
-  constructor(private db: DatabaseSync, sql: string, params: unknown[] = []) {
+  constructor(private db: DatabaseSync, sql: string, params: unknown[] = [], private log?: SqlLog) {
     [this.sql, this.params] = plain(sql, params);
     this.raw = sql;
   }
   private raw: string;
   bind(...params: unknown[]) {
-    return new Stmt(this.db, this.raw, params);
+    return new Stmt(this.db, this.raw, params, this.log);
   }
   rows<T>() {
+    this.log?.(this.sql, this.params);
     return { results: this.db.prepare(this.sql).all(...(this.params as never[])) as T[] };
   }
   async all<T>() {
     return this.rows<T>();
   }
   async first<T>() {
+    this.log?.(this.sql, this.params);
     return (this.db.prepare(this.sql).get(...(this.params as never[])) as T) ?? null;
   }
   async run() {
+    this.log?.(this.sql, this.params);
     const r = this.db.prepare(this.sql).run(...(this.params as never[]));
     return { success: true, meta: { changes: Number(r.changes) } };
   }
 }
 
-export function makeD1(): D1Database {
+export function makeD1(opts: { log?: { fn: SqlLog | null } } = {}): D1Database & { sqlite: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
+  const log: SqlLog = (sql, params) => opts.log?.fn?.(sql, params);
   db.exec(readFileSync(fileURLToPath(new URL("../schema.sql", import.meta.url).href), "utf8"));
   // Then every ALTER in migrations/, in name order, like the live DB.
   const dir = fileURLToPath(new URL("../migrations/", import.meta.url).href);
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) db.exec(readFileSync(dir + f, "utf8"));
   return {
-    prepare: (sql: string) => new Stmt(db, sql),
+    sqlite: db,
+    prepare: (sql: string) => new Stmt(db, sql, [], log),
     // Atomic and synchronous, like D1's: two batches running side by side never interleave.
     batch: async (stmts: Stmt[]) => {
       db.exec("BEGIN");
@@ -57,5 +65,5 @@ export function makeD1(): D1Database {
       db.exec("COMMIT");
       return out;
     },
-  } as unknown as D1Database;
+  } as unknown as D1Database & { sqlite: DatabaseSync };
 }

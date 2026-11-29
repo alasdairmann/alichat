@@ -9,6 +9,7 @@
 import { alert } from "./health";
 import { hmacHex } from "./meta";
 import type { Env } from "./setter";
+import { videoNames } from "./videos";
 
 export const DEBOUNCE_MS = 5 * 60_000; // at most one new batch per this long: emails in between collect into the next one
 export const BATCH_NOW = 20; // ...unless this many are already waiting
@@ -50,7 +51,12 @@ export function findEmail(text: string | null | undefined): string | null {
 export async function captureEmail(d: D1Database, lead: string, email: string, tag: string, triggerId: number | null, now: number): Promise<void> {
   await d.prepare(`UPDATE leads SET email = ?2, email_at = ?3 WHERE subscriber_id = ?1`).bind(lead, email, now).run();
   await d
-    .prepare(`INSERT OR IGNORE INTO substack_handoffs (email, tag, subscriber_id, trigger_id, captured_at, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', ?5)`)
+    // The video they came from: the post this automation's run started on, else their latest comment's.
+    .prepare(
+      `INSERT OR IGNORE INTO substack_handoffs (email, tag, subscriber_id, trigger_id, captured_at, status, updated_at, media_id) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', ?5,
+        COALESCE((SELECT media_id FROM flow_starts WHERE trigger_id = ?4 AND subscriber_id = ?3),
+                 (SELECT media_id FROM comments WHERE subscriber_id = ?3 AND media_id IS NOT NULL ORDER BY created_at DESC LIMIT 1)))`,
+    )
     .bind(email, tag, lead, triggerId, now)
     .run();
 }
@@ -72,6 +78,22 @@ interface Batch {
 const hashToken = (env: Env, token: string) => hmacHex(env.INBOUND_SECRET || "grokbot", `grokbot:${token}`);
 const randomHex = (bytes: number) => [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
+// The batch's emails counted by the video they came from, for Grokbot's message ("2 from <video>"). No emails in it.
+export async function batchVideos(d: D1Database, id: string, now: number): Promise<{ video: string; link: string | null; emails: number }[]> {
+  const { results } = await d.prepare(`SELECT media_id FROM substack_handoffs WHERE batch_id = ?1 ORDER BY id`).bind(id).all<{ media_id: string | null }>();
+  const names = await videoNames(d, results.map((r) => r.media_id ?? ""), now);
+  const out = new Map<string, { video: string; link: string | null; emails: number }>();
+  for (const r of results) {
+    const v = r.media_id ? names.get(r.media_id) : undefined;
+    const video = v?.label || (r.media_id ? "a video (name not looked up yet)" : "no video (came in by DM)");
+    const key = r.media_id ?? "";
+    const row = out.get(key) ?? { video, link: v?.permalink ?? null, emails: 0 };
+    row.emails++;
+    out.set(key, row);
+  }
+  return [...out.values()];
+}
+
 async function batchEmails(d: D1Database, id: string): Promise<string[]> {
   const { results } = await d.prepare(`SELECT email FROM substack_handoffs WHERE batch_id = ?1 ORDER BY id`).bind(id).all<{ email: string }>();
   return results.map((r) => r.email);
@@ -82,13 +104,14 @@ async function send(env: Env, b: Batch, origin: string, now: number): Promise<vo
   const token = randomHex(24);
   await env.DB.prepare(`UPDATE grokbot_batches SET token_hash = ?2 WHERE id = ?1`).bind(b.id, await hashToken(env, token)).run();
   const emails = await batchEmails(env.DB, b.id);
+  const videos = await batchVideos(env.DB, b.id, now).catch(() => []);
   let ok = false;
   let why = "";
   try {
     const res = await fetch(env.GROKBOT_WEBHOOK_URL!, {
       method: "POST",
       headers: { Authorization: `Bearer ${env.GROKBOT_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ batch_id: b.id, tag: b.tag, emails, report_to: `${origin}/grokbot/report`, report_token: token }),
+      body: JSON.stringify({ batch_id: b.id, tag: b.tag, emails, videos, report_to: `${origin}/grokbot/report`, report_token: token }),
       signal: AbortSignal.timeout(20_000),
     });
     ok = res.ok;
@@ -210,7 +233,7 @@ export async function resendFailed(d: D1Database, now: number): Promise<number> 
 export interface SyncSummary {
   counts: Record<string, number>;
   oldestWaiting: number | null;
-  rows: { email: string; tag: string; status: string; detail: string | null; captured_at: number; updated_at: number }[];
+  rows: { email: string; tag: string; status: string; detail: string | null; captured_at: number; updated_at: number; video: string | null; link: string | null }[];
   lastBatch: Batch | null;
 }
 
@@ -220,7 +243,7 @@ export async function summary(d: D1Database): Promise<SyncSummary> {
   for (const r of c) counts[r.status] = r.n;
   const old = await d.prepare(`SELECT MIN(captured_at) AS t FROM substack_handoffs WHERE status = 'waiting'`).first<{ t: number | null }>();
   const { results: rows } = await d
-    .prepare(`SELECT email, tag, status, detail, captured_at, updated_at FROM substack_handoffs ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'waiting' THEN 1 WHEN 'sent' THEN 2 ELSE 3 END, captured_at DESC LIMIT 200`)
+    .prepare(`SELECT h.email, h.tag, h.status, h.detail, h.captured_at, h.updated_at, v.label AS video, v.permalink AS link FROM substack_handoffs h LEFT JOIN videos v ON v.media_id = h.media_id ORDER BY CASE h.status WHEN 'failed' THEN 0 WHEN 'waiting' THEN 1 WHEN 'sent' THEN 2 ELSE 3 END, h.captured_at DESC LIMIT 200`)
     .all<SyncSummary["rows"][number]>();
   const lastBatch = await d.prepare(`SELECT * FROM grokbot_batches ORDER BY created_at DESC LIMIT 1`).first<Batch>();
   return { counts, oldestWaiting: old?.t ?? null, rows, lastBatch };

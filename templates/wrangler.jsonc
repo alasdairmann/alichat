@@ -9,6 +9,8 @@
   ],
   // Workers AI: Deepgram/Whisper transcribe voice notes (src/media.ts).
   "ai": { "binding": "AI" },
+  // Which version is live: the usage guard checks reads 30 min after each deploy (src/guard.ts).
+  "version_metadata": { "binding": "CF_VERSION" },
   // Autopilot sends run here: typing pauses outlast the ~30s a webhook's waitUntil gets, a queue job has minutes.
   // `npm run setup` creates the queue.
   "queues": {

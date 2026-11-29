@@ -32,7 +32,7 @@ const HELD_SQL = `SELECT m.subscriber_id, l.username, MAX(m.created_at) AS card_
   FROM messages m JOIN leads l ON l.subscriber_id = m.subscriber_id
   WHERE m.created_at > ?1 AND m.role = 'bot' AND m.text = '[attachment]' AND l.test = 0
     AND (m.mid IS NULL OR NOT EXISTS (SELECT 1 FROM flow_sends s WHERE s.mid = m.mid))
-    AND NOT EXISTS (SELECT 1 FROM flow_sends s WHERE s.subscriber_id = m.subscriber_id AND s.status = 'sent' AND s.created_at > m.created_at)
+    AND NOT EXISTS (SELECT 1 FROM flow_sends s WHERE s.subscriber_id = m.subscriber_id AND +s.status = 'sent' AND s.created_at > m.created_at)
     AND NOT EXISTS (SELECT 1 FROM thread_takeovers t WHERE t.subscriber_id = m.subscriber_id AND t.taken_at > m.created_at)
   GROUP BY m.subscriber_id ORDER BY card_at`;
 

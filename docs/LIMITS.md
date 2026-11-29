@@ -31,6 +31,14 @@ AliChat also uses some of each with nobody messaging: about 2,000 requests, 5,00
 
 **Watch it:** the **Cloudflare plan usage** bar on Home shows the fullest allowance for today. Hover it for all of them.
 
+**The usage guard watches it for you** (needs `CF_USAGE_TOKEN`; alerts need `ALERT_TOPIC`). Every 10 minutes it works out where each daily allowance is heading by midnight UTC at the current pace:
+
+- **On course for 70%:** your phone gets an alert naming the heaviest database queries of the last hour.
+- **90% used, or on course for 100% with 30% gone (Workers Free only):** AliChat pauses its background checks (replies to another tool's cards, the missed-DM and missed-comment checks, profile pictures) and alerts you. DMs, comment replies and automations keep going. A banner on every console page says why, with a **Turn back on** button; after that it won't pause again until the allowance resets.
+- **30 minutes after every deploy**, it compares each query's reads with the day before and alerts you if the new version reads much more.
+
+The limit is shared by every database on your Cloudflare account, so another app there counts too; the guard watches the total.
+
 **The fix is Workers Paid**, $5 a month: dash.cloudflare.com → Workers & Pages → Plans. It includes 10 million requests, 50 million rows written and 25 billion rows read a month, which is far beyond what one Instagram account sends.
 
 ## Instagram: the hourly limits

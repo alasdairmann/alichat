@@ -36,7 +36,8 @@ Testing from the editor (the **Test** code) adds the email to the **real** queue
 
 ```text
 This routine is started by a webhook. The body is:
-{ "batch_id": "...", "tag": "<your tag>", "emails": ["..."], "report_to": "...", "report_token": "..." }
+{ "batch_id": "...", "tag": "<your tag>", "emails": ["..."], "videos": [{"video": "...", "link": "...", "emails": 2}],
+  "report_to": "...", "report_token": "..." }
 
 Add the emails in Substack: https://<you>.substack.com/publish/subscribers/add → Free subscription,
 "Send welcome email" ticked, "Apply tags" ticked with the tag from the body, paste the emails
@@ -47,8 +48,11 @@ Then, from your terminal, report once to https://<your-alichat>.workers.dev/grok
 curl -s -X POST "https://<your-alichat>.workers.dev/grokbot/report" -H "Content-Type: application/json" \
   -d '{"batch_id":"<batch_id>","report_token":"<report_token>","done":true}'
 
-Rules: only accept the tag <your tag>. Paste addresses only into Substack's add box. Run summaries are counts only.
+Rules: only accept the tag <your tag>. Paste addresses only into Substack's add box. Run summaries are counts only,
+by video from "videos" (e.g. "2 from <video>").
 ```
+
+**Which video each email came from.** `videos` counts the batch's emails by the post they commented on, named by the caption line only that post has (the rest of most captions is the same template), with its link. AliChat looks a video up on Instagram once (one call for the newest 50 captions) and saves it, and skips the lookup while Meta's allowance is running high; that batch then says "a video (name not looked up yet)". Emails that came in by DM keyword say "no video (came in by DM)". The Substack page shows the same name next to each email.
 
 Keep the prompt short. Grokbot is better at following a few clear rules than a long list of what-ifs.
 

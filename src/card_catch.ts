@@ -14,6 +14,9 @@ import type { Env } from "./setter";
 export const CATCH_WAIT_MIN = 3; // long enough for the other tool to answer first, if it's still on
 const WINDOW_MS = 23 * 3600_000; // a bot may only send within 24 h of their last message; keep an hour spare
 const PER_RUN = 5; // each start is a few outside requests; the cron minute shares 50
+// The missed-DM sync (every 15 min) records a dropped DM at the time it was sent, so it can land behind the last scan.
+const SCAN_OVERLAP_MS = 30 * 60_000;
+const SAVE_SCAN_MS = 5 * 60_000; // move the saved scan point in steps, not a settings write every minute
 const FREE_GRACE_MS = 60_000; // after the other app's hold on a thread runs out, wait this long before trying again
 const MAX_TRIES = 5; // retries timed to a hold running out; the 24 h window bounds them anyway
 
@@ -84,22 +87,37 @@ export async function catchForeignCards(env: Env, now: number): Promise<void> {
   if (!flow) return;
   if (await retireIfDone(env, now)) return;
   const wait = Number((await db.getSetting(env.DB, "card_catch_wait_min")) ?? CATCH_WAIT_MIN) * 60_000;
-  const { results: fresh } = await env.DB.prepare(
-    `SELECT l.subscriber_id FROM leads l
-     WHERE l.last_inbound_at BETWEEN ?1 AND ?2 AND l.test = 0 AND l.subscriber_id NOT LIKE 'g:%'
-       AND NOT EXISTS (SELECT 1 FROM card_catches c WHERE c.subscriber_id = l.subscriber_id)
-       AND NOT EXISTS (SELECT 1 FROM flow_sends s WHERE s.subscriber_id = l.subscriber_id AND s.status = 'sent')
-     ORDER BY l.last_inbound_at LIMIT ?3`,
-  )
-    .bind(now - WINDOW_MS, now - wait, PER_RUN * 4)
-    .all<{ subscriber_id: string }>();
   const { results: due } = await env.DB.prepare(
     `SELECT c.subscriber_id, c.attempts FROM card_catches c JOIN leads l ON l.subscriber_id = c.subscriber_id
      WHERE c.status = 'failed' AND c.retry_at <= ?1 AND l.last_inbound_at >= ?2 ORDER BY c.retry_at LIMIT ?3`,
   )
     .bind(now, now - WINDOW_MS, PER_RUN)
     .all<{ subscriber_id: string; attempts: number }>();
-  if (!fresh.length && !due.length) return;
+  // `+s.status`: without the +, SQLite looks sends up by status, walking every sent row in the table for each lead
+  // (the real cause of 29 Nov 2026's 8k rows a run); with it, by lead (flow_sends_by_lead). test/read_budget.test.ts.
+  // Only leads that wrote since the last scan (less SCAN_OVERLAP_MS, for DMs the missed-DM sync fills in late).
+  // Rescanning the whole 23 h every minute re-read every lead AliChat had messaged, ~8k rows a minute, and used up
+  // D1's free daily reads by itself.
+  const scannedTo = Number((await db.getSetting(env.DB, "card_catch_scanned_to")) ?? 0);
+  const upTo = now - wait;
+  const limit = PER_RUN * 4;
+  const { results: fresh } = await env.DB.prepare(
+    `SELECT l.subscriber_id, l.last_inbound_at FROM leads l
+     WHERE l.last_inbound_at BETWEEN ?1 AND ?2 AND l.test = 0 AND l.subscriber_id NOT LIKE 'g:%'
+       AND NOT EXISTS (SELECT 1 FROM card_catches c WHERE c.subscriber_id = l.subscriber_id)
+       AND NOT EXISTS (SELECT 1 FROM flow_sends s WHERE s.subscriber_id = l.subscriber_id AND +s.status = 'sent')
+     ORDER BY l.last_inbound_at LIMIT ?3`,
+  )
+    .bind(Math.max(now - WINDOW_MS, scannedTo - SCAN_OVERLAP_MS), upTo, limit)
+    .all<{ subscriber_id: string; last_inbound_at: number }>();
+  // Where the next scan starts: `upTo` once every lead up to it is judged, else the last lead judged (ties at that
+  // time are scanned again; judged ones drop out through card_catches).
+  let judgedTo: number | null = null;
+  const saveScan = async (done: boolean) => {
+    const reached = done && fresh.length < limit ? upTo : (judgedTo ?? scannedTo);
+    if (reached >= scannedTo + SAVE_SCAN_MS) await db.setSetting(env.DB, "card_catch_scanned_to", String(reached));
+  };
+  if (!fresh.length && !due.length) return saveScan(true);
   const token = await db.getSetting(env.DB, "ig_token");
   if (!token) return;
   const thread = async (lead: string) =>
@@ -137,8 +155,13 @@ export async function catchForeignCards(env: Env, now: number): Promise<void> {
     started++;
     await start(lead, attempts + 1);
   }
-  for (const { subscriber_id: lead } of fresh) {
-    if (started >= PER_RUN) break;
+  let done = true;
+  for (const { subscriber_id: lead, last_inbound_at: at } of fresh) {
+    if (started >= PER_RUN) {
+      done = false;
+      break;
+    }
+    judgedTo = at;
     const verdict = await thread(lead);
     // Every verdict is final: how a thread opened never changes, and a thread someone answered stays answered.
     if (!verdict) {
@@ -152,4 +175,5 @@ export async function catchForeignCards(env: Env, now: number): Promise<void> {
     started++;
     await start(lead, 1);
   }
+  await saveScan(done);
 }

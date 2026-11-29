@@ -79,6 +79,8 @@ These are the steps in `MY-SETUP.md`. The step number is where to look.
 
 On Cloudflare's free plan the database can only be read and written so much per day (about 800 new commenters' worth; see [LIMITS.md](LIMITS.md)). A very busy day or a big import uses it up, and then the console, your automations and incoming messages all pause until midnight UTC. Nothing is lost: missed comments and messages are picked up afterwards. The lasting fix is Workers Paid ($5 a month): dash.cloudflare.com → Workers & Pages → Plans.
 
+If a banner says **Background checks paused**, the usage guard stopped AliChat's background checks before the daily allowance ran out (see [LIMITS.md](LIMITS.md)). Find what's reading so much with `npx wrangler d1 insights alichat --sort-by reads --time-period 1d`, fix or wait it out, then press **Turn back on**.
+
 ## Watching it live
 
 ```bash

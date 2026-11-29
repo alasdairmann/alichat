@@ -39,6 +39,7 @@ export interface Env {
   LIVE?: DurableObjectNamespace; // real-time Inbox: open tabs' WebSockets (src/live.ts)
   CF_USAGE_TOKEN?: string; // Home's Cloudflare plan usage bar (src/cfusage.ts): Account Analytics Read (+ Billing Read)
   CF_USAGE_ACCOUNT_ID?: string; // optional: otherwise the first account the token can see
+  CF_VERSION?: { id: string; tag?: string; timestamp?: string }; // version_metadata binding: the post-deploy read check (src/guard.ts)
   CF_USAGE_PLAN?: string; // optional "free" | "paid", when the token can't read billing
 }
 
@@ -301,18 +302,19 @@ async function keepTokenFresh(env: Env, now: number): Promise<void> {
   await db.setSetting(env.DB, "ig_token_at", String(now));
 }
 
-export async function tick(env: Env, now: number): Promise<void> {
+// `background` false = the usage guard tripped (src/guard.ts): skip the DM sync and profile pictures.
+export async function tick(env: Env, now: number, background = true): Promise<void> {
   if (env.TRANSPORT === "meta") {
     await keepTokenFresh(env, now).catch((e) => logError(env.DB, "token refresh", null, e, now));
     // Background checks stand down while Meta's hourly allowance is 75%+ used or Meta is refusing calls: what's left
     // goes to DMs people are waiting on (src/metausage.ts).
     await probeIfDue(env, now).catch((e) => logError(env.DB, "Meta usage check", null, e, now)); // the app's hourly number, every 15 min
     const busy = await metaBusy(env.DB, now);
-    if (!busy) await syncIfDue(env, now).catch((e) => logError(env.DB, "DM sync", null, e, now)); // DMs the webhook dropped
+    if (!busy && background) await syncIfDue(env, now).catch((e) => logError(env.DB, "DM sync", null, e, now)); // DMs the webhook dropped
     // Once an hour (20 contacts, so at most 20 of Meta's hourly calls): pictures are cosmetic, Meta's allowance isn't.
     // After the sync, never before: the whole cron run shares one budget of outside requests (50 on the free plan),
     // and a big profile batch first used to leave the sync none ("Too many subrequests").
-    if (!busy && Math.floor(now / 60_000) % 60 === 0) await refreshProfiles(env, now).catch((e) => logError(env.DB, "profiles", null, e, now));
+    if (!busy && background && Math.floor(now / 60_000) % 60 === 0) await refreshProfiles(env, now).catch((e) => logError(env.DB, "profiles", null, e, now));
   }
 
   // Everything below is the AI setter. Without an Anthropic key it can't draft anything, and its per-minute scans

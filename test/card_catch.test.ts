@@ -137,6 +137,30 @@ describe("catching replies to another tool's card", () => {
   });
 });
 
+describe("scanning only new inbound threads", () => {
+  it("moves its scan point forward, yet still catches a DM the missed-DM sync records late", async () => {
+    const env = makeEnv();
+    await automation(env);
+    await catchForeignCards(env, T + 60 * MIN); // nothing yet: the scan point moves to (now - wait)
+    const point = Number(await db.getSetting(env.DB, "card_catch_scanned_to"));
+    expect(point).toBe(T + 57 * MIN);
+    // The sync finds a dropped DM 20 min after it was sent: behind the scan point, inside the overlap.
+    await thread(env, LEAD, [["bot", "[attachment]", T + 30 * MIN], ["lead", "Send it", T + 50 * MIN]]);
+    await catchForeignCards(env, T + 70 * MIN);
+    expect(sentTexts()).toEqual(["Where should I email it?"]);
+  });
+
+  it("doesn't look again at a lead it scanned long ago", async () => {
+    const env = makeEnv();
+    await automation(env);
+    await catchForeignCards(env, T + 5 * 3600_000); // scan point now 5 h in
+    // Recorded 2 h behind the scan point (well past the overlap): a full 23 h rescan would have caught it, this doesn't.
+    await thread(env, LEAD, [["bot", "[attachment]", T + 2 * 3600_000], ["lead", "Send it", T + 3 * 3600_000]]);
+    await catchForeignCards(env, T + 5 * 3600_000 + MIN);
+    expect(sentTexts()).toEqual([]);
+  });
+});
+
 describe("retrying a start Instagram refused", () => {
   const status = async (env: Env) =>
     env.DB.prepare(`SELECT status, attempts, retry_at FROM card_catches WHERE subscriber_id = ?1`).bind(LEAD).first<{ status: string; attempts: number; retry_at: number | null }>();

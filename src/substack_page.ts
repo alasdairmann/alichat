@@ -33,7 +33,7 @@ export async function substackPage(env: Env, who: Role): Promise<Response> {
   const rows = s.rows
     .map(
       (r) =>
-        `<tr><td>${esc(r.email)}</td><td>${esc(r.tag)}</td><td>${LABEL[r.status] ?? esc(r.status)}${r.detail ? `<br><small>${esc(r.detail)}</small>` : ""}</td><td><small>${ago(r.captured_at, now)}</small></td></tr>`,
+        `<tr><td>${esc(r.email)}</td><td>${r.video ? (r.link ? `<a href="${esc(r.link)}" target="_blank" rel="noopener">${esc(r.video)}</a>` : esc(r.video)) : "<small>-</small>"}</td><td>${esc(r.tag)}</td><td>${LABEL[r.status] ?? esc(r.status)}${r.detail ? `<br><small>${esc(r.detail)}</small>` : ""}</td><td><small>${ago(r.captured_at, now)}</small></td></tr>`,
     )
     .join("");
   const body = `<div class="card"><div class="ph"><div><h2>Emails on their way into Substack</h2><p>${
@@ -46,7 +46,7 @@ export async function substackPage(env: Env, who: Role): Promise<Response> {
 <div style="display:flex;gap:12px;margin:12px 0">
 ${s.counts.failed ? `<form method="post" action="/admin/substack"><input type="hidden" name="do" value="resend"><button>Resend ${s.counts.failed} failed</button></form>` : ""}
 <a class="btn" href="/admin/substack.csv">Download waiting + failed (CSV)</a></div>
-${rows ? `<table style="width:100%"><thead><tr><th align="left">Email</th><th align="left">Tag</th><th align="left">Status</th><th align="left">Captured</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No emails captured yet.</p>"}</div>`;
+${rows ? `<table style="width:100%"><thead><tr><th align="left">Email</th><th align="left">Video</th><th align="left">Tag</th><th align="left">Status</th><th align="left">Captured</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No emails captured yet.</p>"}</div>`;
   return page("Substack", body, who, env);
 }
 

@@ -14,6 +14,7 @@ import { flowClick, flowSignals, handleInboundFlow, handlePostback, handleRead, 
 import { handleReport, pushToGrokbot } from "./substack";
 import { substackCsv, substackPage, substackPost } from "./substack_page";
 import { catchForeignCards } from "./card_catch";
+import { checkUsage, deployCheck, resume, shedding } from "./guard";
 import { missedPage } from "./missed";
 import { handleClick } from "./links";
 import { getSubscriber, parseInbound } from "./manychat";
@@ -231,6 +232,11 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
       if (pathname === "/admin/missed") return missedPage(e, req, who);
       if (pathname.startsWith("/admin/flows")) return req.method === "POST" ? flowsAdminPost(e, req, pathname, who) : flowsPage(e, req, pathname, who);
       if (pathname.startsWith("/admin/automations/") && req.method === "POST") return flowsAdminPost(e, req, pathname, who);
+      if (pathname === "/admin/usage-guard/resume" && req.method === "POST") {
+        if (who !== "admin") return new Response("not allowed for the reviewer login", { status: 403 });
+        await resume(e, Date.now());
+        return Response.redirect(new URL(req.headers.get("Referer") ?? "/admin/dashboard", req.url).toString(), 303);
+      }
       const own = await consoleRoute(e, req, pathname, who);
       if (own) return own;
       if (req.method === "POST") return handleAdminPost(e, req, pathname, who);
@@ -254,20 +260,26 @@ export default {
 
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
-      loadAccount(env.DB).then(() => withSettings(env)).then((e) =>
+      loadAccount(env.DB).then(() => withSettings(env)).then(async (e) => {
+        // The usage guard (src/guard.ts) tripped: the background checks wait; what people are waiting on still runs.
+        const bg = !(await shedding(e.DB).catch(() => false));
+        const background = (name: string, run: () => Promise<unknown>) => (bg ? cronStep(e, name, Date.now(), run) : Promise.resolve());
         // Each step on its own: one failing never stops the rest, and five failures in a row text the owner.
-        Promise.all([
-          cronStep(e, "setter", Date.now(), () => tick(e, Date.now())),
+        await Promise.all([
+          cronStep(e, "setter", Date.now(), () => tick(e, Date.now(), bg)),
           cronStep(e, "flow delays", Date.now(), () => runDueFlows(e, Date.now())),
           cronStep(e, "email waits", Date.now(), () => runDueWaits(e, Date.now())), // "Ask for email" steps nobody answered
-          cronStep(e, "card catch", Date.now(), () => catchForeignCards(e, Date.now())), // yeses to another tool's card it never answered
+          background("card catch", () => catchForeignCards(e, Date.now())), // yeses to another tool's card it never answered
           cronStep(e, "grokbot push", Date.now(), () => pushToGrokbot(e, ORIGIN, Date.now())), // captured emails -> Substack
           cronStep(e, "comment queue", Date.now(), async () => drainComments(e.DB, await getSetting(e.DB, "ig_token"), e.LINK, Date.now())),
-          cronStep(e, "comment backfill", Date.now(), () => syncComments(e, Date.now())), // comments the webhook missed
-          cronStep(e, "next post", Date.now(), async () => nextPostIfDue(e, await getSetting(e.DB, "ig_token"), Date.now())), // a Next Post or Reel trigger finds its post (fallback, every 15 min)
+          background("comment backfill", () => syncComments(e, Date.now())), // comments the webhook missed
+          background("next post", async () => nextPostIfDue(e, await getSetting(e.DB, "ig_token"), Date.now())), // a Next Post or Reel trigger finds its post (fallback, every 15 min)
           cronStep(e, "health", Date.now(), () => checkHealth(e, Date.now())),
-        ]).then(() => flushMetaUsage(e.DB)),
-      ),
+          cronStep(e, "usage guard", Date.now(), () => checkUsage(e, Date.now())), // Cloudflare allowance pace + kill switch
+          cronStep(e, "deploy check", Date.now(), () => deployCheck(e, Date.now())), // reads 30 min after a new version
+        ]);
+        await flushMetaUsage(e.DB);
+      }),
     );
   },
 } satisfies ExportedHandler<Env, SendJob>;

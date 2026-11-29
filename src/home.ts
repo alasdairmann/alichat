@@ -7,6 +7,7 @@
 
 import { esc, page, type Role } from "./admin";
 import { cloudflareUsage, usageWidget } from "./cfusage";
+import { deployLine } from "./guard";
 import { metaWidget, readMetaUsage } from "./metausage";
 import { barRow, CHART_JS, lineChart } from "./charts";
 import { agoLong, RANGE_LABEL, RANGES, type Range } from "./dashboard";
@@ -169,7 +170,7 @@ export async function homePage(env: Env, who: Role, range: Range, now: number, t
   const problems = who === "admin" ? await recentProblems(env.DB, now - DAY) : [];
   // Cloudflare plan usage, owner only (cached 10 min in settings, so most loads make no outside call).
   const usage =
-    who === "admin" ? usageWidget(await cloudflareUsage(env, now), !!env.CF_USAGE_TOKEN, now) + metaWidget(await readMetaUsage(env.DB), now) : "";
+    who === "admin" ? usageWidget(await cloudflareUsage(env, now), !!env.CF_USAGE_TOKEN, now, await deployLine(env.DB, now).catch(() => "")) + metaWidget(await readMetaUsage(env.DB), now) : "";
 
   const label = RANGE_LABEL[range];
   const stat = (name: string, value: string, sub: string) => `<div class="stat"><div class="lbl">${name}</div><b>${value}</b>${sub}</div>`;

@@ -6,6 +6,7 @@ import * as db from "./db";
 import { fetchAccount, recentMedia, type Media } from "./meta";
 import { hasSession } from "./session";
 import { takeoverBanner } from "./takeover";
+import { usageBanner } from "./guard";
 import type { Env } from "./setter";
 import { HEAD, icon, LOGO } from "./theme";
 
@@ -104,7 +105,8 @@ export async function page(active: Section, body: string, who: Role, env: Env, o
   const key = active.toLowerCase();
   const title = opts.title ?? TITLE[active];
   // Conversations another app still holds after a switch (src/takeover.ts): asked about on every page until handled.
-  const banner = who === "admin" ? await takeoverBanner(env.DB, Date.now()).catch(() => "") : "";
+  // The usage guard tripped (src/guard.ts): shown to the owner on every page until they turn the checks back on.
+  const banner = who === "admin" ? (await usageBanner(env.DB).catch(() => "")) + (await takeoverBanner(env.DB, Date.now()).catch(() => "")) : "";
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)} · AliChat</title>${HEAD}</head><body class="p-${key}">
 <aside class="side" aria-label="Main navigation"><a class="brand" href="/admin/dashboard"><span class="logo" aria-hidden="true">${LOGO}</span><span class="l">AliChat</span></a>

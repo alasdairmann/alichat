@@ -13,12 +13,12 @@ const DAY = 24 * 60 * 60 * 1000;
 const TTL = 10 * 60 * 1000;
 const API = "https://api.cloudflare.com/client/v4";
 
-type Key = "requests" | "cpu" | "d1_read" | "d1_write" | "d1_storage" | "queue" | "do" | "ai";
+export type Key = "requests" | "cpu" | "d1_read" | "d1_write" | "d1_storage" | "queue" | "do" | "ai";
 type Unit = "count" | "bytes" | "ms";
 
 // Allowances (developers.cloudflare.com, Nov 2026). Free resets daily at 00:00 UTC; Paid is per billing month,
 // except Workers AI's 10,000 neurons, which are per day on both. Paid's price is what each unit over costs.
-const NAME: Record<Key, string> = {
+export const NAME: Record<Key, string> = {
   requests: "Worker requests",
   cpu: "CPU time",
   d1_read: "Database rows read",
@@ -56,6 +56,7 @@ export interface CfUsage {
   since: number; // start of the period the numbers cover (free: today UTC; paid: the billing month)
   resets: number; // when they start again
   meters: CfMeter[];
+  prev?: { at: number; meters: CfMeter[] }; // the reading before this one in the same period: how fast it's going now
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -161,8 +162,32 @@ export async function fetchUsage(env: Env, now: number, account?: string): Promi
   return { at: now, plan: p.plan, planKnown: p.known, since, resets, meters, account: acct };
 }
 
+// The account's heaviest D1 queries between two times (every database on the account: the free allowance is shared).
+export interface QueryUse {
+  query: string;
+  db: string;
+  runs: number;
+  rowsRead: number;
+  rowsWritten: number;
+}
+export async function topQueries(env: Env, account: string, from: number, to: number, by: "rowsRead" | "rowsWritten" = "rowsRead", limit = 50): Promise<QueryUse[]> {
+  const q = `query ($a: String!, $s: Time!, $e: Time!) { viewer { accounts(filter: {accountTag: $a}) { d1QueriesAdaptiveGroups(limit: ${limit}, filter: {datetime_geq: $s, datetime_leq: $e}, orderBy: [sum_${by}_DESC]) { count sum { rowsRead rowsWritten } dimensions { query databaseId } } } } }`;
+  const data = await cf<{ viewer: { accounts: { d1QueriesAdaptiveGroups: { count: number; sum: { rowsRead: number; rowsWritten: number }; dimensions: { query: string; databaseId: string } }[] }[] } }>(
+    env.CF_USAGE_TOKEN!,
+    "/graphql",
+    { method: "POST", body: JSON.stringify({ query: q, variables: { a: account, s: iso(from), e: iso(to) } }) },
+  );
+  return (data.viewer.accounts[0]?.d1QueriesAdaptiveGroups ?? []).map((g) => ({
+    query: g.dimensions.query,
+    db: g.dimensions.databaseId,
+    runs: g.count,
+    rowsRead: g.sum.rowsRead,
+    rowsWritten: g.sum.rowsWritten,
+  }));
+}
+
 // The cached reading, refreshed when it's older than 10 minutes. A failed refresh keeps showing the last one.
-export async function cloudflareUsage(env: Env, now: number): Promise<{ usage: CfUsage | null; error: string | null }> {
+export async function cloudflareUsage(env: Env, now: number): Promise<{ usage: (CfUsage & { account?: string }) | null; error: string | null }> {
   if (!env.CF_USAGE_TOKEN) return { usage: null, error: null };
   const row = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'cf_usage'`).first<{ value: string }>();
   let cached: (CfUsage & { account?: string }) | null = null;
@@ -171,7 +196,8 @@ export async function cloudflareUsage(env: Env, now: number): Promise<{ usage: C
   } catch {}
   if (cached && now - cached.at < TTL) return { usage: cached, error: null };
   try {
-    const fresh = await fetchUsage(env, now, cached?.account);
+    const fresh: CfUsage & { account: string } = await fetchUsage(env, now, cached?.account);
+    if (cached && cached.since === fresh.since) fresh.prev = { at: cached.at, meters: cached.meters };
     await env.DB.prepare(`INSERT INTO settings (key, value) VALUES ('cf_usage', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(JSON.stringify(fresh)).run();
     return { usage: fresh, error: null };
   } catch (e) {
@@ -182,7 +208,7 @@ export async function cloudflareUsage(env: Env, now: number): Promise<{ usage: C
 
 // ---------- rendering ----------
 
-const fmt = (n: number, unit: Unit = "count"): string => {
+export const fmt = (n: number, unit: Unit = "count"): string => {
   if (unit === "bytes") return n >= GB ? `${+(n / GB).toFixed(2)} GB` : n >= 1e6 ? `${+(n / 1e6).toFixed(1)} MB` : `${Math.round(n / 1e3)} KB`;
   const s = n >= 1e9 ? `${+(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)}B` : n >= 1e6 ? `${+(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e4 ? `${+(n / 1e3).toFixed(n >= 1e5 ? 0 : 1)}k` : Math.round(n).toLocaleString("en-US");
   return unit === "ms" ? `${s} ms` : s;
@@ -199,7 +225,7 @@ const ago = (ms: number) => {
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
 };
 
-const limitFor = (u: CfUsage, k: Key) => (u.plan === "paid" ? PAID[k] : FREE[k]);
+export const limitFor = (u: CfUsage, k: Key) => (u.plan === "paid" ? PAID[k] : FREE[k]);
 
 // The fullest allowance: that's the one that runs out first.
 export function headline(u: CfUsage): number {
@@ -209,7 +235,7 @@ export function headline(u: CfUsage): number {
 const shell = (bar: string, pop: string, label = "Cloudflare plan usage") =>
   `<div class="cfu" tabindex="0" aria-describedby="cfu-pop"><span class="cfu-l">${label}</span>${bar}<div class="cfu-pop" id="cfu-pop" role="tooltip">${pop}</div></div>`;
 
-export function usageWidget(state: { usage: CfUsage | null; error: string | null }, hasToken: boolean, now: number): string {
+export function usageWidget(state: { usage: CfUsage | null; error: string | null }, hasToken: boolean, now: number, extra = ""): string {
   if (!hasToken)
     return shell(
       `<b class="cfu-n">Set up</b>`,
@@ -248,6 +274,6 @@ export function usageWidget(state: { usage: CfUsage | null; error: string | null
   const pop = `<h3>${planName}${u.planKnown ? "" : " <small>(assumed)</small>"}</h3>
 <p class="cfu-s">Usage ${period} · resets in ${until(u.resets - now)}</p>
 <table>${rows}</table>${next}
-<p class="cfu-f">Updated ${ago(now - u.at)}${state.error ? " · last refresh failed" : ""}${u.planKnown ? "" : " · give the token Billing · Read, or set CF_USAGE_PLAN, to confirm the plan"}.</p>`;
+${extra}<p class="cfu-f">Updated ${ago(now - u.at)}${state.error ? " · last refresh failed" : ""}${u.planKnown ? "" : " · give the token Billing · Read, or set CF_USAGE_PLAN, to confirm the plan"}.</p>`;
   return shell(bar, pop);
 }

@@ -115,7 +115,8 @@ export async function checkHealth(env: Env, now: number): Promise<void> {
     await alert(env, "sends", `${failed!.n} sends failed in 15 min`, `Last error: ${failed!.comment_error ?? failed!.draft_error ?? "see the console"}`, now);
   }
 
-  const queue = await env.DB.prepare(`SELECT COUNT(*) n, MIN(created_at) oldest FROM comments WHERE status = 'queued'`).first<{ n: number; oldest: number | null }>();
+  // INDEXED BY: with the planner's statistics (nearly every comment 'sent'), SQLite reads the whole table here instead.
+  const queue = await env.DB.prepare(`SELECT COUNT(*) n, MIN(created_at) oldest FROM comments INDEXED BY comments_queue WHERE status = 'queued'`).first<{ n: number; oldest: number | null }>();
   if (queue && (queue.n > 50 || (queue.oldest && now - queue.oldest > 30 * MIN))) {
     await alert(env, "queue", `${queue.n} comment DMs waiting`, `Instagram's 750/hour private-reply cap or errors are holding them; the oldest has waited ${Math.round((now - (queue.oldest ?? now)) / MIN)} min. They keep retrying for 7 days.`, now);
   }
