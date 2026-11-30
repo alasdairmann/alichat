@@ -13,7 +13,9 @@ const MAX_SINGLE = 3; // videos older than the newest 50: looked up one call eac
 const RETRY_EMPTY_MS = 24 * 60 * 60_000;
 const MAX_LABEL = 120;
 
-const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+// Numbers don't make a line unique: the template's "Comment “portfolio” ... up +70% this year" changes its figure now
+// and then, and "+200%" once won over the reel's real title line ("Leopold's biggest mistake. 255.") as its name.
+const norm = (s: string) => s.replace(/\d+(?:[.,]\d+)*/g, "#").replace(/\s+/g, " ").trim().toLowerCase();
 // Lines worth naming a video by: not blank, not only hashtags / mentions / emoji / punctuation.
 const meaningful = (line: string) => /[\p{L}\p{N}]/u.test(line.replace(/[#@][\p{L}\p{N}_.]+/gu, ""));
 const clip = (s: string) => {

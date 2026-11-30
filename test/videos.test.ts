@@ -14,6 +14,11 @@ describe("videoLabel", () => {
     const others = [cap("Why I sold Tesla"), cap("My biggest loser this year"), cap("The ETF I'd buy today")];
     expect(videoLabel(cap("I bought more Nvidia"), others)).toBe("I bought more Nvidia");
   });
+  it("a template line whose number changed isn't unique: the title line still names the video", () => {
+    const ad = (n: string, title: string) => `Comment “portfolio” to see my full portfolio up +${n}% this year\n\nHey I'm Alasdair\n\n${title}\n\n#investing`;
+    const others = [ad("70", "ChatGPT turns 4! 253."), ad("70", "Wall Street vs Leopold. 248."), ad("70", "\"beginner's luck\". 254.")];
+    expect(videoLabel(ad("200", "Leopold's biggest mistake. 255."), others)).toBe("Leopold's biggest mistake. 255.");
+  });
   it("falls back to the first real line when nothing is unique, or there's too little to compare", () => {
     expect(videoLabel(cap("x"), [cap("x"), cap("x"), cap("x")])).toBe("Here's how my portfolio did");
     expect(videoLabel("#tags only\nHello there", [])).toBe("#tags only");
