@@ -14,9 +14,9 @@ comment → DM → "Ask for email" step → email saved on the contact
 ```
 
 - **Batching.** The first email after a quiet spell goes straight away. Any that arrive within the next 5 minutes wait and go together (or as soon as 20 are waiting). Only one batch is out at a time.
-- **Safety net.** If the webhook call fails, AliChat retries after 5, 15 and 60 minutes, then alerts your phone (if `ALERT_TOPIC` is set) and puts the emails back in the queue. A batch with no report after 30 minutes goes back in the queue too. That's usually Grokbot stuck on an approval card.
+- **Safety net.** If the webhook call fails, AliChat retries after 5, 15 and 60 minutes, then alerts your phone (if `ALERT_TOPIC` is set) and puts the emails back in the queue. A batch with no report after 30 minutes goes back in the queue too and is handed over again. That's usually Grokbot signed out of Substack or stuck on an approval card. While it keeps not reporting, AliChat waits longer each time (30 min, 1 h, 2 h, then every 4 h), each resend carries `attempt` and a `note` saying it's the same emails again (so Grokbot doesn't count them as new leads, or the old ones as lost), and your phone gets one alert per resend. Nothing is lost: AliChat keeps every email until a report comes back.
 - **One-time report token.** Each batch carries its own `report_token`, and AliChat stores only its hash. So no standing password ever goes into Grokbot's instructions.
-- **Manual fallback.** The console's **Substack** page shows every email's status, has a **Resend failed** button, and a **CSV** download you can paste into Substack yourself.
+- **Manual fallback.** The console's **Substack** page shows every email's status, has a **Resend failed** button, a **Send to Grokbot now** button (press it once Grokbot is signed back in, instead of waiting for the next timed resend), and a **CSV** download you can paste into Substack yourself.
 
 ## 1. Build the flow
 

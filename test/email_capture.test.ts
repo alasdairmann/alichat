@@ -454,6 +454,51 @@ describe("handing emails to Grokbot", () => {
     expect((await report(env, { batch_id: first.batch_id, report_token: first.report_token, done: true })).status).toBe(403); // the old token is dead
   });
 
+  it("while Grokbot keeps not reporting (signed out), it waits 30 min, 1 h, 2 h, 4 h between resends and says it's a resend", async () => {
+    const env = makeEnv();
+    const T = 1_800_000_000_000;
+    await captured(env, ["a@x.com"], T);
+    let t = T + DEBOUNCE_MS;
+    await pushToGrokbot(env, ORIGIN, t);
+    expect(hookCalls()[0].body.note).toBeUndefined(); // a first send is just a batch
+    for (const [i, wait] of [30, 60, 120, 240, 240].entries()) {
+      await pushToGrokbot(env, ORIGIN, t + wait * 60_000 - 60_000);
+      expect(hookCalls()).toHaveLength(i + 1); // not yet
+      t += wait * 60_000;
+      await pushToGrokbot(env, ORIGIN, t); // expires it and hands the same email over again
+      expect(hookCalls()).toHaveLength(i + 2);
+      const body = hookCalls()[i + 1].body;
+      expect(body.emails).toEqual(["a@x.com"]);
+      expect(body.attempt).toBe(i + 2);
+      expect(body.note).toMatch(/nothing was lost/);
+    }
+    // A report puts it back to normal: the next batch gets no note and 30 min.
+    const last = hookCalls().at(-1)!.body;
+    await report(env, { batch_id: last.batch_id, report_token: last.report_token, done: true });
+    await captured(env, ["b@x.com"], t);
+    t += DEBOUNCE_MS;
+    await pushToGrokbot(env, ORIGIN, t);
+    expect(hookCalls().at(-1)!.body).toMatchObject({ emails: ["b@x.com"] });
+    expect(hookCalls().at(-1)!.body.note).toBeUndefined();
+    await pushToGrokbot(env, ORIGIN, t + 30 * 60_000);
+    expect(hookCalls().at(-1)!.body.attempt).toBe(2);
+  });
+
+  it('"Send to Grokbot now" drops the unreported batch and sends everything waiting at once, with a fresh 30 min', async () => {
+    const env = makeEnv();
+    const T = 1_800_000_000_000;
+    await captured(env, ["a@x.com"], T);
+    await pushToGrokbot(env, ORIGIN, T);
+    await pushToGrokbot(env, ORIGIN, T + 31 * 60_000); // unreported: resent, next wait 1 h
+    await captured(env, ["b@x.com"], T + 32 * 60_000);
+    await pushToGrokbot(env, ORIGIN, T + 33 * 60_000, true);
+    expect(hookCalls()).toHaveLength(3);
+    expect(hookCalls()[2].body.emails).toEqual(["a@x.com", "b@x.com"]);
+    expect(hookCalls()[2].body.note).toBeUndefined();
+    await pushToGrokbot(env, ORIGIN, T + 63 * 60_000 + 1000); // 30 min after, not 1 h
+    expect(hookCalls()).toHaveLength(4);
+  });
+
   it("does nothing until Grokbot is set up", async () => {
     const env = makeEnv(false);
     await captured(env, ["a@x.com"], 0);

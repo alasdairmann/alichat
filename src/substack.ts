@@ -4,8 +4,10 @@
 // go together when those 5 minutes are up. Grokbot POSTs the result back to /grokbot/report. Nothing polls. The ledger (substack_handoffs) is ours; Grokbot only ever sees its own batch.
 //
 // Statuses: waiting (captured) -> sent (in a batch Grokbot accepted) -> added | refused | failed (its report).
-// A batch with no report after 30 min is expired and its emails go back to waiting.
+// A batch with no report in time is expired and its emails go back to waiting. "In time" is 30 min, then 1 h, 2 h, 4 h
+// while Grokbot keeps not reporting (usually: signed out of Substack), so a dead Grokbot isn't woken every 30 min.
 
+import { getSetting, setSetting } from "./db";
 import { alert } from "./health";
 import { hmacHex } from "./meta";
 import type { Env } from "./setter";
@@ -16,6 +18,11 @@ export const BATCH_NOW = 20; // ...unless this many are already waiting
 const MAX_BATCH = 50;
 const RETRY_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000]; // after a webhook call fails; the third failure alerts
 const ONE_AT_A_TIME_MS = 30 * 60_000; // a sent batch with no report holds the next one back this long, then is resent
+const MAX_WAIT_MS = 4 * 60 * 60_000; // ...doubling per unreported batch in a row, up to this
+const UNREPORTED = "grokbot_unreported"; // setting: batches in a row Grokbot accepted but never reported on
+// How long a batch gets to be reported on, after `streak` unreported batches in a row: 30 min, 1 h, 2 h, 4 h, 4 h...
+export const reportWindow = (streak: number) => Math.min(ONE_AT_A_TIME_MS * 2 ** Math.max(0, streak), MAX_WAIT_MS);
+const unreported = async (d: D1Database) => Number((await getSetting(d, UNREPORTED)) ?? 0) || 0;
 
 const EMAIL = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}/;
 
@@ -105,13 +112,23 @@ async function send(env: Env, b: Batch, origin: string, now: number): Promise<vo
   await env.DB.prepare(`UPDATE grokbot_batches SET token_hash = ?2 WHERE id = ?1`).bind(b.id, await hashToken(env, token)).run();
   const emails = await batchEmails(env.DB, b.id);
   const videos = await batchVideos(env.DB, b.id, now).catch(() => []);
+  // After unreported batches, say so: Grokbot keeps nothing between runs and otherwise reads each resend as new leads
+  // (or the earlier ones as lost). The emails are all in this body; AliChat holds them until a report comes back.
+  const streak = await unreported(env.DB);
+  const window = reportWindow(streak);
+  const resend = streak
+    ? {
+        attempt: streak + 1,
+        note: `Resend: the last ${streak === 1 ? "batch" : `${streak} batches`} got no report (probably signed out of Substack). These emails include the same ones again, nothing was lost. Add them as normal and report back.`,
+      }
+    : {};
   let ok = false;
   let why = "";
   try {
     const res = await fetch(env.GROKBOT_WEBHOOK_URL!, {
       method: "POST",
       headers: { Authorization: `Bearer ${env.GROKBOT_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ batch_id: b.id, tag: b.tag, emails, videos, report_to: `${origin}/grokbot/report`, report_token: token }),
+      body: JSON.stringify({ batch_id: b.id, tag: b.tag, emails, videos, ...resend, report_to: `${origin}/grokbot/report`, report_token: token }),
       signal: AbortSignal.timeout(20_000),
     });
     ok = res.ok;
@@ -121,7 +138,8 @@ async function send(env: Env, b: Batch, origin: string, now: number): Promise<vo
   }
   if (ok) {
     await env.DB.batch([
-      env.DB.prepare(`UPDATE grokbot_batches SET status = 'sent', sent_at = ?2, attempts = attempts + 1, last_error = NULL WHERE id = ?1`).bind(b.id, now),
+      // next_try_at on a sent batch: when it expires unreported.
+      env.DB.prepare(`UPDATE grokbot_batches SET status = 'sent', sent_at = ?2, next_try_at = ?3, attempts = attempts + 1, last_error = NULL WHERE id = ?1`).bind(b.id, now, now + window),
       env.DB.prepare(`UPDATE substack_handoffs SET status = 'sent', updated_at = ?2 WHERE batch_id = ?1 AND status = 'waiting'`).bind(b.id, now),
     ]);
     return;
@@ -138,21 +156,45 @@ async function send(env: Env, b: Batch, origin: string, now: number): Promise<vo
   }
 }
 
-// Cron, every minute. At most one batch is in Grokbot's hands at a time.
-export async function pushToGrokbot(env: Env, origin: string, now: number): Promise<void> {
+// When a sent batch expires unreported. Batches sent before 30 Nov 2026 have no deadline stored (next_try_at is from
+// before they were sent): those get 30 min.
+const deadline = (b: Batch) => (b.next_try_at > (b.sent_at ?? 0) ? b.next_try_at : (b.sent_at ?? 0) + ONE_AT_A_TIME_MS);
+
+const hours = (ms: number) => (ms < 60 * 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 3_600_000)} h`);
+
+// Cron, every minute. At most one batch is in Grokbot's hands at a time. `force` (the console's "Send to Grokbot now",
+// once Grokbot is signed back in): drop the unreported batch and any webhook backoff, and send everything waiting now.
+export async function pushToGrokbot(env: Env, origin: string, now: number, force = false): Promise<void> {
   if (!env.GROKBOT_WEBHOOK_URL || !env.GROKBOT_KEY) return;
   const d = env.DB;
   // A batch Grokbot accepted but hasn't reported on.
   const open = await d.prepare(`SELECT * FROM grokbot_batches WHERE status = 'sent' ORDER BY sent_at LIMIT 1`).first<Batch>();
   if (open) {
-    if (now - (open.sent_at ?? now) < ONE_AT_A_TIME_MS) return;
-    // No report in time: Grokbot's run stopped (an approval, a browser hiccup). It keeps nothing, so the emails go
-    // back in the queue and the next batch hands them over again. Substack doesn't duplicate a subscriber.
+    if (!force && now < deadline(open)) return;
+    // No report in time: Grokbot's run stopped (signed out of Substack, an approval, a browser hiccup). It keeps
+    // nothing, so the emails go back in the queue and the next batch hands them over again. Substack doesn't duplicate
+    // a subscriber.
     await d.batch([
       d.prepare(`UPDATE grokbot_batches SET status = 'expired', token_hash = '' WHERE id = ?1`).bind(open.id),
       d.prepare(`UPDATE substack_handoffs SET status = 'waiting', batch_id = NULL, updated_at = ?2 WHERE batch_id = ?1 AND status = 'sent'`).bind(open.id, now),
     ]);
-    await alert(env, "grokbot stale", "Grokbot didn't report back", `Batch ${open.id} got no report in ${Math.round(ONE_AT_A_TIME_MS / 60_000)} min. Its emails are queued again for the next batch.`, now);
+    if (!force) {
+      const streak = (await unreported(d)) + 1;
+      await setSetting(d, UNREPORTED, String(streak));
+      const n = (await d.prepare(`SELECT COUNT(*) AS n FROM substack_handoffs WHERE status = 'waiting'`).first<{ n: number }>())?.n ?? 0;
+      await alert(
+        env,
+        "grokbot stale",
+        "Grokbot didn't report back",
+        `${streak === 1 ? "Its last run" : `${streak} runs in a row`} got no report: probably signed out of Substack. ${n} email(s) waiting, none lost. Resending now, then waiting ${hours(reportWindow(streak))} for a report. Once Grokbot is signed in, press "Send to Grokbot now" on the Substack page.`,
+        now,
+        0,
+      );
+    }
+  }
+  if (force) {
+    await setSetting(d, UNREPORTED, "0");
+    await d.prepare(`UPDATE grokbot_batches SET next_try_at = ?1 WHERE status = 'pending'`).bind(now).run();
   }
   // A batch whose webhook call failed, due for another try.
   const retry = await d.prepare(`SELECT * FROM grokbot_batches WHERE status = 'pending' AND next_try_at <= ?1 ORDER BY created_at LIMIT 1`).bind(now).first<Batch>();
@@ -165,7 +207,7 @@ export async function pushToGrokbot(env: Env, origin: string, now: number): Prom
   if (!oldest) return;
   // Straight away after a quiet spell; within 5 minutes of the last batch they collect (unless 20 are already waiting).
   const last = await d.prepare(`SELECT MAX(created_at) AS t FROM grokbot_batches`).first<{ t: number | null }>();
-  if (last?.t && now - last.t < DEBOUNCE_MS && oldest.n < BATCH_NOW) return;
+  if (!force && last?.t && now - last.t < DEBOUNCE_MS && oldest.n < BATCH_NOW) return;
   const id = `b_${randomHex(8)}`;
   await d.batch([
     d.prepare(`INSERT INTO grokbot_batches (id, tag, token_hash, status, created_at) VALUES (?1, ?2, '', 'pending', ?3)`).bind(id, oldest.tag, now),
@@ -218,6 +260,7 @@ export async function handleReport(req: Request, env: Env, now: number): Promise
   const told = new Set([...added, ...refused, ...failed.map((f) => f.email)]);
   for (const e of inBatch) if (!told.has(e)) stmts.push(set("failed", e, failedAll ?? "Not in Grokbot's report"));
   stmts.push(env.DB.prepare(`UPDATE grokbot_batches SET status = 'reported', reported_at = ?2, token_hash = '' WHERE id = ?1`).bind(b.id, now));
+  stmts.push(env.DB.prepare(`INSERT INTO settings (key, value) VALUES (?1, '0') ON CONFLICT(key) DO UPDATE SET value = '0'`).bind(UNREPORTED)); // Grokbot is back
   await env.DB.batch(stmts);
   const failures = inBatch.size - added.length - refused.length;
   if (failures) await alert(env, "grokbot failed", "Grokbot couldn't add some emails", `${failures} of ${inBatch.size} in batch ${b.id}${failedAll ? `: ${failedAll}` : ""}. Resend them from Substack sync in the console.`, now);
