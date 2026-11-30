@@ -10,44 +10,76 @@ const H = 3600_000;
 const MIN = 60_000;
 const MIDNIGHT = 1_800_000_000_000 - (1_800_000_000_000 % DAY);
 
-// A reading `hours` into the UTC day with `reads` rows read, and optionally the one 10 min before.
-function reading(hours: number, reads: number, prevReads?: number, plan: "free" | "paid" = "free"): CfUsage {
-  const at = MIDNIGHT + hours * H;
-  return {
-    at,
-    plan,
-    planKnown: true,
-    since: MIDNIGHT,
-    resets: MIDNIGHT + DAY,
-    meters: [{ key: "d1_read", used: reads }],
-    prev: prevReads === undefined ? undefined : { at: at - 10 * MIN, meters: [{ key: "d1_read", used: prevReads }] },
+// A reading `hours` into the UTC day, as the guard sees it: readings every 10 min over the 3 h before (some from the
+// day before), with rows read at `perMin(minutesIntoTheDay)` a minute.
+function reading(hours: number, perMin: (m: number) => number, plan: "free" | "paid" = "free"): CfUsage {
+  const usedAt = (m: number) => {
+    const from = Math.floor(m / 1440) * 1440;
+    let n = 0;
+    for (let i = from; i < m; i++) n += perMin(i);
+    return n;
   };
+  const point = (m: number) => {
+    const since = MIDNIGHT + Math.floor(m / 1440) * DAY;
+    return { at: MIDNIGHT + m * MIN, since, meters: [{ key: "d1_read" as const, used: usedAt(m) }] };
+  };
+  const now = Math.round(hours * 60);
+  const history = [];
+  for (let m = now - 180; m < now; m += 10) history.push(point(m));
+  const cur = point(now);
+  return { ...cur, plan, planKnown: true, resets: cur.since + DAY, history };
 }
+const steady = (n: number) => () => n;
+// Quiet (50 rows a minute) until `from` minutes into the day, then n a minute.
+const leakFrom = (from: number, n: number) => (m: number) => (m >= from ? n : 50);
 
 describe("pace", () => {
-  it("projects from the pace since the last reading, not the day's average", () => {
-    // 29 Nov 2026: ~6k rows a minute. Two hours in, 720k used; the last 10 min added 60k.
-    const p = paces(reading(2, 720_000, 660_000))[0];
-    expect(Math.round(p.projected / 1e6)).toBe(Math.round((720_000 + 6_000 * 22 * 60) / 1e6)); // ~8.6M
-    expect(p.projectedPct).toBeGreaterThan(170);
-    // After a fix the pace drops, and so does the projection, even though the day's average is still high.
-    expect(paces(reading(3, 800_000, 799_000))[0].projectedPct).toBeLessThan(20);
+  it("measures the last 3 h against their share of the day", () => {
+    // 29 Nov 2026: ~6k rows a minute. 6k × 1,440 = 8.6M a day: 173% of the free 5M.
+    const p = paces(reading(5, steady(6_000)))[0];
+    expect(p.recent).toBe(6_000 * 180);
+    expect(Math.round(p.pacePct)).toBe(173);
+    // After a fix the pace drops at once, though most of the day's reads are already used.
+    const fixed = paces(reading(10, leakFrom(0, 6_000)))[0]; // sanity: still leaking
+    expect(fixed.pacePct).toBeGreaterThan(170);
+    const after = paces(reading(10, (m) => (m < 6 * 60 ? 6_000 : 50)))[0];
+    expect(after.usedPct).toBeGreaterThan(40);
+    expect(after.pacePct).toBeLessThan(5);
   });
 
-  it("averages over at least 30 min early in the day", () => {
-    expect(paces(reading(0.05, 50_000))[0].projected).toBeLessThan(5_000_000 * 5);
+  it("carries the window across midnight", () => {
+    const p = paces(reading(1, steady(6_000)))[0]; // 1 h into the day, 2 h of yesterday in the window
+    // Less up to 10 min: the rows between the last reading before midnight and midnight itself aren't seen.
+    expect(p.recent).toBeGreaterThanOrEqual(6_000 * 170);
+    expect(p.usedPct).toBeLessThan(10);
+    expect(verdict(reading(1, steady(6_000))).trip?.key).toBe("d1_read");
+  });
+
+  it("a new install with no history averages the day so far, over at least 30 min", () => {
+    const u = { ...reading(0.05, steady(1_000)), history: [] };
+    expect(paces(u)[0].pacePct).toBeLessThan(100);
   });
 });
 
 describe("verdict", () => {
-  it("warns on a bad pace early, trips once 30% is gone, and always at 90%", () => {
-    expect(verdict(reading(2, 720_000, 660_000))).toMatchObject({ trip: null, warn: { key: "d1_read" } });
-    expect(verdict(reading(6, 1_600_000, 1_540_000)).trip?.key).toBe("d1_read");
-    expect(verdict(reading(23, 4_600_000, 4_599_000)).trip?.key).toBe("d1_read"); // 92% used, slow pace
-    expect(verdict(reading(12, 1_000_000, 995_000))).toEqual({ trip: null, warn: null });
+  it("trips once the last 3 h read more than an eighth of the day", () => {
+    // A leak from 08:00 at 6k a minute: 625k (5M ÷ 8) is reached about 1¾ h in.
+    expect(verdict(reading(9.5, leakFrom(480, 6_000)))).toMatchObject({ trip: null, warn: { key: "d1_read" } });
+    expect(verdict(reading(9.85, leakFrom(480, 6_000))).trip?.key).toBe("d1_read");
+  });
+  it("a short burst inside a quiet 3 h doesn't trip", () => {
+    // 200k in 10 min (a backfill), otherwise 50 a minute: 3% of the day.
+    const burst = (m: number) => (m >= 600 && m < 610 ? 20_000 : 50);
+    expect(verdict(reading(11, burst)).trip).toBeNull();
+  });
+  it("always trips at 90% used, however slow it's going now", () => {
+    expect(verdict(reading(23, (m) => (m < 600 ? 7_500 : 10))).trip?.key).toBe("d1_read");
+  });
+  it("a normal day changes nothing", () => {
+    expect(verdict(reading(12, steady(50)))).toEqual({ trip: null, warn: null });
   });
   it("never trips on Workers Paid: going over is billed there, not stopped", () => {
-    const u = reading(12, 24e9, 23.9e9, "paid");
+    const u = { ...reading(12, steady(1e6), "paid"), resets: MIDNIGHT + 30 * DAY };
     expect(verdict(u).trip).toBeNull();
     expect(verdict(u).warn).not.toBeNull();
   });
@@ -77,7 +109,7 @@ describe("kill switch", () => {
   }
 
   it("trips, texts the owner, shows a banner, and stays off until they turn it back on", async () => {
-    const u = reading(6, 1_600_000, 1_540_000);
+    const u = reading(6, steady(6_000));
     const env = await envWith(u);
     await checkUsage(env, u.at + MIN);
     expect(await shedding(env.DB)).toBe(true);
@@ -89,21 +121,20 @@ describe("kill switch", () => {
     expect(await usageBanner(env.DB)).toBe("");
 
     // The same day, worse: the owner said carry on, so no second trip until the reset.
-    const later = reading(8, 2_500_000, 2_400_000);
+    const later = reading(8, steady(6_000));
     await db.setSetting(env.DB, "cf_usage", JSON.stringify({ ...later, account: "acct" }));
     await checkUsage(env, later.at + MIN);
     expect(await shedding(env.DB)).toBe(false);
 
     // Next day: it can trip again.
-    const next = { ...reading(6, 1_600_000, 1_540_000), at: MIDNIGHT + DAY + 6 * H, since: MIDNIGHT + DAY, resets: MIDNIGHT + 2 * DAY };
-    next.prev = { at: next.at - 10 * MIN, meters: [{ key: "d1_read", used: 1_540_000 }] };
+    const next = reading(30, steady(6_000));
     await db.setSetting(env.DB, "cf_usage", JSON.stringify({ ...next, account: "acct" }));
     await checkUsage(env, next.at + MIN);
     expect(await shedding(env.DB)).toBe(true);
   });
 
   it("a healthy day changes nothing and sends nothing", async () => {
-    const u = reading(12, 1_000_000, 995_000);
+    const u = reading(12, steady(50));
     const env = await envWith(u);
     await checkUsage(env, u.at + MIN);
     expect(await shedding(env.DB)).toBe(false);
@@ -135,7 +166,7 @@ describe("after a deploy", () => {
         : Response.json({ data: { viewer: { accounts: [{ d1QueriesAdaptiveGroups: [{ count: 30, sum: { rowsRead: 180_000, rowsWritten: 0 }, dimensions: { query: "SELECT scan", databaseId: "d" } }] }] } } }),
     );
     vi.stubGlobal("fetch", fetches);
-    await db.setSetting(env.DB, "cf_usage", JSON.stringify({ ...reading(10, 1_000_000), at: at + 30 * MIN, account: "acct" }));
+    await db.setSetting(env.DB, "cf_usage", JSON.stringify({ ...reading(10.5, steady(50)), account: "acct" }));
     await deployCheck(env, at);
     expect(JSON.parse((await db.getSetting(env.DB, "deploy_check"))!)).toEqual({ version: "v2", at });
     await deployCheck(env, at + 10 * MIN);

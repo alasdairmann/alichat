@@ -2,22 +2,25 @@
 //
 // 29 Nov 2026: one every-minute scan read 8.5M rows in a day, D1's free allowance (5M a day, shared by every database
 // on the Cloudflare account) ran out, and every read failed until midnight UTC: console, bot and cron all down. This
-// watches the same numbers Home's Cloudflare bar shows (src/cfusage.ts, refreshed every 10 min) and judges where each
-// daily allowance is heading by its reset, at the pace of the last reading:
+// watches the same numbers Home's Cloudflare bar shows (src/cfusage.ts, refreshed every 10 min) and judges each daily
+// allowance by its pace over the last 3 hours (WINDOW_MS): rows read in that window against the share of the day's
+// allowance that window gets (limit ÷ 8). Three hours smooths over a one-off burst (a backfill, a heavy page load) and
+// still catches a steady leak early: 29 Nov's 6k rows a minute trips it after about 1¾ h, 12% of the day gone.
 //
-// - WARN (phone alert, every 3 h): on course for 70%+ of an allowance, or already 70% used. Names the heaviest queries.
-// - TRIP (Workers Free only; on Paid going over is billed, not stopped): 90% used, or on course for 100%+ with 30%
-//   already gone. The background checks stop (shedding()): card catch, the missed-DM and missed-comment checks, the
-//   "next post" fallback, profile pictures. DMs, comment replies, automations and email capture keep going: they're
-//   what people are waiting on, and the background checks are where runaway reads come from. A banner on every console
-//   page says what tripped it, and stays until the owner presses "Turn back on" (then it can't trip again until the
-//   allowance resets).
+// - WARN (phone alert, every 3 h): reading at the pace of 50%+ of an allowance a day, or 70% already used. Names the
+//   heaviest queries.
+// - TRIP (Workers Free only; on Paid going over is billed, not stopped): the last 3 h read more than their share of the
+//   day (a pace that would use up the allowance), or 90% used. The background checks stop (shedding()): card catch, the
+//   missed-DM and missed-comment checks, the "next post" fallback, profile pictures. DMs, comment replies, automations
+//   and email capture keep going: they're what people are waiting on, and the background checks are where runaway
+//   reads come from. A banner on every console page says what tripped it, and stays until the owner presses "Turn back
+//   on" (then it can't trip again until the allowance resets).
 //
 // - DEPLOY CHECK: 30 min after a new version goes live (the CF_VERSION binding), compares each query's reads since then
 //   with the 24 h before. A query on course for 10%+ of the daily allowance that reads twice as fast as before (or is
 //   new), or all reads together on course for 50%+, gets a phone alert and a line on Home.
 
-import { cloudflareUsage, fmt, limitFor, NAME, topQueries, type CfUsage, type Key, type QueryUse } from "./cfusage";
+import { cloudflareUsage, fmt, limitFor, NAME, topQueries, WINDOW_MS, type CfUsage, type Key, type QueryUse } from "./cfusage";
 import { esc } from "./admin";
 import * as db from "./db";
 import { alert } from "./health";
@@ -27,11 +30,11 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
-export const WARN_PCT = 70;
+export const WARN_PCT = 70; // of the allowance used
+export const WARN_PACE_PCT = 50; // reading at the pace of half the allowance a day
 export const TRIP_USED_PCT = 90;
-export const TRIP_PACE_MIN_USED_PCT = 30; // a pace alone can be a short burst; with this much gone it isn't
-const MIN_RATE_WINDOW = 5 * MIN; // two readings closer than this say little about pace
-const MIN_ELAPSED = 30 * MIN; // early in the day, average over at least this long
+export const TRIP_PACE_PCT = 100; // the last 3 h read more than their share of the day
+const MIN_WINDOW = 30 * MIN; // a pace over less than this is mostly noise
 const WARN_EVERY = 3 * HOUR;
 const DAILY: Key[] = ["requests", "d1_read", "d1_write", "queue", "do", "ai"]; // storage isn't a rate
 
@@ -43,38 +46,62 @@ export interface Pace {
   key: Key;
   used: number;
   limit: number;
-  projected: number; // where it ends up at the reset, at the current pace
+  recent: number; // used in the window the pace is measured over
+  windowMs: number;
+  pacePct: number; // the allowance a whole period would use at the recent pace (free: a day)
+  projected: number; // where it ends up at the reset, at the recent pace
   usedPct: number;
   projectedPct: number;
 }
 
-// Where each allowance is heading. Pace = the change since the previous reading, or the period's average before there
-// is one. Cloudflare's numbers trail by a few minutes, which only makes this a little late.
+// Each allowance's recent pace: the readings of the last 3 h (u.history), adding up the rise between each pair; across
+// a reset the count starts again from 0, so a pair that spans one adds the later reading. Before there's 30 min of
+// history (a new install), the period's average so far, over at least 30 min. Cloudflare's numbers trail by a few
+// minutes, which only makes this a little late.
 export function paces(u: CfUsage): Pace[] {
+  const points = [...(u.history ?? []).filter((h) => h.at >= u.at - WINDOW_MS - 10 * MIN), { at: u.at, since: u.since, meters: u.meters }];
+  const span = u.at - points[0].at;
   const out: Pace[] = [];
   for (const m of u.meters) {
     if (!DAILY.includes(m.key)) continue;
     const limit = limitFor(u, m.key);
     if (!limit) continue;
-    const before = u.prev?.meters.find((p) => p.key === m.key);
-    const gap = u.prev ? u.at - u.prev.at : 0;
-    const rate = before && gap >= MIN_RATE_WINDOW ? Math.max(0, m.used - before.used) / gap : m.used / Math.max(u.at - u.since, MIN_ELAPSED);
+    let recent = m.used;
+    let windowMs = Math.max(u.at - u.since, MIN_WINDOW);
+    if (span >= MIN_WINDOW) {
+      recent = 0;
+      for (let i = 1; i < points.length; i++) {
+        const at = (p: (typeof points)[number]) => p.meters.find((x) => x.key === m.key)?.used ?? 0;
+        recent += points[i].since === points[i - 1].since ? Math.max(0, at(points[i]) - at(points[i - 1])) : at(points[i]);
+      }
+      windowMs = span;
+    }
+    const rate = recent / windowMs;
     const projected = m.used + rate * Math.max(0, u.resets - u.at);
-    out.push({ key: m.key, used: m.used, limit, projected, usedPct: (100 * m.used) / limit, projectedPct: (100 * projected) / limit });
+    out.push({
+      key: m.key,
+      used: m.used,
+      limit,
+      recent,
+      windowMs,
+      pacePct: (100 * rate * (u.resets - u.since)) / limit,
+      projected,
+      usedPct: (100 * m.used) / limit,
+      projectedPct: (100 * projected) / limit,
+    });
   }
-  return out.sort((a, b) => b.projectedPct - a.projectedPct);
+  return out.sort((a, b) => b.pacePct - a.pacePct);
 }
 
 export function verdict(u: CfUsage): { trip: Pace | null; warn: Pace | null } {
   const ps = paces(u);
-  const trip =
-    u.plan === "free" ? (ps.find((p) => p.usedPct >= TRIP_USED_PCT || (p.projectedPct >= 100 && p.usedPct >= TRIP_PACE_MIN_USED_PCT)) ?? null) : null;
-  const warn = ps.find((p) => p.projectedPct >= WARN_PCT || p.usedPct >= WARN_PCT) ?? null;
+  const trip = u.plan === "free" ? (ps.find((p) => p.pacePct >= TRIP_PACE_PCT || p.usedPct >= TRIP_USED_PCT) ?? null) : null;
+  const warn = ps.find((p) => p.pacePct >= WARN_PACE_PCT || p.usedPct >= WARN_PCT) ?? null;
   return { trip, warn };
 }
 
 type GuardState =
-  | { state: "tripped"; at: number; key: Key; usedPct: number; projectedPct: number; resets: number }
+  | { state: "tripped"; at: number; key: Key; usedPct: number; pacePct?: number; projectedPct: number; resets: number }
   | { state: "override"; at: number; until: number };
 
 async function readState(d1: D1Database): Promise<GuardState | null> {
@@ -93,6 +120,7 @@ export async function shedding(d1: D1Database): Promise<boolean> {
 }
 
 const pct = (n: number) => `${Math.round(n)}%`;
+const hours = (ms: number) => (ms >= 90 * MIN ? `${+(ms / HOUR).toFixed(1)} h` : `${Math.round(ms / MIN)} min`);
 const short = (q: string) => q.replace(/\s+/g, " ").trim().slice(0, 140);
 
 async function heaviest(env: Env, account: string | undefined, key: Key, now: number): Promise<string> {
@@ -115,13 +143,14 @@ export async function checkUsage(env: Env, now: number): Promise<void> {
   const overridden = st?.state === "override" && now < st.until;
 
   if (trip && st?.state !== "tripped" && !overridden) {
-    const s: GuardState = { state: "tripped", at: now, key: trip.key, usedPct: trip.usedPct, projectedPct: trip.projectedPct, resets: usage.resets };
+    const s: GuardState = { state: "tripped", at: now, key: trip.key, usedPct: trip.usedPct, pacePct: trip.pacePct, projectedPct: trip.projectedPct, resets: usage.resets };
     await db.setSetting(env.DB, "usage_guard", JSON.stringify(s));
     await alert(
       env,
       "usage-trip",
       `background checks paused (${NAME[trip.key]} ${pct(trip.usedPct)})`,
-      `${NAME[trip.key]}: ${fmt(trip.used)} of ${fmt(trip.limit)} used today, on course for ${pct(trip.projectedPct)} by midnight UTC. ` +
+      `${NAME[trip.key]}: ${fmt(trip.recent)} in the last ${hours(trip.windowMs)}, the pace of ${pct(trip.pacePct)} of the allowance a day. ` +
+        `${fmt(trip.used)} of ${fmt(trip.limit)} used so far; at this pace ${pct(trip.projectedPct)} by midnight UTC. ` +
         `AliChat stopped its background checks so the allowance lasts; DMs and comment replies still go out. ` +
         `Turn them back on from the banner in the console once you've found the cause.` +
         (await heaviest(env, usage.account, trip.key, now)),
@@ -134,8 +163,8 @@ export async function checkUsage(env: Env, now: number): Promise<void> {
     await alert(
       env,
       `usage-warn:${warn.key}`,
-      `${NAME[warn.key]} on course for ${pct(warn.projectedPct)} today`,
-      `${fmt(warn.used)} of ${fmt(warn.limit)} used (${pct(warn.usedPct)}). At this pace it reaches ${pct(warn.projectedPct)} by midnight UTC.` +
+      `${NAME[warn.key]} at the pace of ${pct(warn.pacePct)} of the allowance a day`,
+      `${fmt(warn.recent)} in the last ${hours(warn.windowMs)}. ${fmt(warn.used)} of ${fmt(warn.limit)} used (${pct(warn.usedPct)}); at this pace ${pct(warn.projectedPct)} by midnight UTC.` +
         (usage.plan === "free" ? ` At 100% every read fails until then.` : "") +
         (await heaviest(env, usage.account, warn.key, now)),
       now,
@@ -155,7 +184,7 @@ export async function usageBanner(d1: D1Database): Promise<string> {
   const st = await readState(d1);
   if (st?.state !== "tripped") return "";
   return `<div class="card takeover guard"><div><b>Background checks paused to save your Cloudflare allowance</b>
-<p class="note">${esc(NAME[st.key])} was at ${pct(st.usedPct)} of today's allowance and on course for ${pct(st.projectedPct)} by midnight UTC, when every database read would start failing. DMs, comment replies and automations still go out. Paused: replies to another tool's cards, the missed-DM and missed-comment checks, and profile pictures.</p>
+<p class="note">${esc(NAME[st.key])} was ${st.pacePct === undefined ? "" : `reading at the pace of ${pct(st.pacePct)} of the daily allowance over the last 3 hours, `}at ${pct(st.usedPct)} used and on course for ${pct(st.projectedPct)} by midnight UTC. At 100% every database read fails until then. DMs, comment replies and automations still go out. Paused: replies to another tool's cards, the missed-DM and missed-comment checks, and profile pictures.</p>
 <p class="note">To find the cause, ask Claude to run <code>npx wrangler d1 insights alichat --sort-by reads --time-period 1d</code>.</p></div>
 <div class="takeover-b"><form method="post" action="/admin/usage-guard/resume"><button>Turn back on</button></form></div></div>`;
 }

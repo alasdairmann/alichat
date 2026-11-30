@@ -56,8 +56,15 @@ export interface CfUsage {
   since: number; // start of the period the numbers cover (free: today UTC; paid: the billing month)
   resets: number; // when they start again
   meters: CfMeter[];
-  prev?: { at: number; meters: CfMeter[] }; // the reading before this one in the same period: how fast it's going now
+  // Earlier readings from the last WINDOW_MS (oldest first): what the usage guard measures the recent pace over.
+  history?: CfReading[];
 }
+export interface CfReading {
+  at: number;
+  since: number;
+  meters: CfMeter[];
+}
+export const WINDOW_MS = 3 * 3600_000;
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const day = (ms: number) => iso(ms).slice(0, 10);
@@ -197,7 +204,8 @@ export async function cloudflareUsage(env: Env, now: number): Promise<{ usage: (
   if (cached && now - cached.at < TTL) return { usage: cached, error: null };
   try {
     const fresh: CfUsage & { account: string } = await fetchUsage(env, now, cached?.account);
-    if (cached && cached.since === fresh.since) fresh.prev = { at: cached.at, meters: cached.meters };
+    if (cached)
+      fresh.history = [...(cached.history ?? []), { at: cached.at, since: cached.since, meters: cached.meters }].filter((h) => h.at >= fresh.at - WINDOW_MS - TTL);
     await env.DB.prepare(`INSERT INTO settings (key, value) VALUES ('cf_usage', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(JSON.stringify(fresh)).run();
     return { usage: fresh, error: null };
   } catch (e) {
