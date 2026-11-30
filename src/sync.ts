@@ -8,7 +8,9 @@
 
 import { MSG_FIELDS, partsFromApi, saveParts, type ApiMessageDetail, type Part } from "./attachments";
 import * as db from "./db";
-import { fetchProfile, graph, GRAPH } from "./meta";
+import { handleInboundFlow } from "./flows";
+import { logError } from "./health";
+import { fetchProfile, graph, GRAPH, type MetaEvent } from "./meta";
 import { saveProfile } from "./profiles";
 import type { Env } from "./setter";
 
@@ -17,6 +19,11 @@ import type { Env } from "./setter";
 const ME_KEY = "ig_account_id";
 const OVERLAP_MS = 2 * 60 * 1000; // re-check a little behind the watermark: updated_time and our clock can disagree
 const MAX_PAGES = 4; // 40 threads a tick (graph.facebook.com refuses bigger pages with rich fields); a longer outage is what scripts/backfill.mjs is for
+// A DM the webhook dropped still gets its automation (a typed "Send it", an email for an Ask for email step, a keyword),
+// as the webhook would have run it. Only the newest recovered message of a thread, only while nothing of ours follows it,
+// only inside the 24 h window, and at most this many a pass: each can send DMs, and the cron's outside requests are shared.
+export const SYNC_FLOWS_PER_RUN = 5;
+const WINDOW_MS = 24 * 3600_000;
 
 interface ApiMessage extends Omit<ApiMessageDetail, "attachments"> {
   id: string;
@@ -84,6 +91,7 @@ export async function syncRecent(env: Env, now: number): Promise<number> {
   let next: string | undefined = `/me/conversations?platform=instagram&limit=10&fields=${encodeURIComponent(fields)}`;
   let newest = watermark;
   let added = 0;
+  const flows = { left: SYNC_FLOWS_PER_RUN };
   for (let pageNo = 0; next && pageNo < MAX_PAGES; pageNo++) {
     let page: { data: ApiConversation[]; paging?: { next?: string } };
     try {
@@ -109,7 +117,7 @@ export async function syncRecent(env: Env, now: number): Promise<number> {
       }
       const other = others[0];
       if (!other) continue;
-      added += await syncThread(env, token, other, c.messages?.data ?? [], me);
+      added += await syncThread(env, token, other, c.messages?.data ?? [], me, now, flows);
     }
     next = reachedOld ? undefined : page.paging?.next;
   }
@@ -118,16 +126,29 @@ export async function syncRecent(env: Env, now: number): Promise<number> {
   return added;
 }
 
-async function syncThread(env: Env, token: string, other: { id: string; username?: string }, msgs: ApiMessage[], me: string): Promise<number> {
+async function syncThread(
+  env: Env,
+  token: string,
+  other: { id: string; username?: string },
+  msgs: ApiMessage[],
+  me: string,
+  now: number,
+  flows: { left: number },
+): Promise<number> {
   const lead = await db.getLead(env.DB, other.id);
   const after = lead?.last_at ?? 0;
   const sorted = [...msgs].sort((a, b) => Date.parse(a.created_time) - Date.parse(b.created_time));
   let added = 0;
+  let pending: MetaEvent | null = null; // the newest recovered message from them with nothing of ours after it
   for (const m of sorted) {
     const at = Date.parse(m.created_time);
+    if (m.from?.id === me) pending = null; // we answered after it (any of ours in the API's page counts, stored or not)
     if (at <= after) continue; // only the missing tail
     const known = await env.DB.prepare(`SELECT 1 FROM messages WHERE mid = ?1`).bind(m.id).first();
-    if (known) continue;
+    if (known) {
+      if (m.from?.id !== me) pending = null; // the webhook brought a later one and already handled it
+      continue;
+    }
     const text = syncText(m);
     if (m.from?.id === me) {
       // Someone on our side answered: stale drafts and nudges go, but no pause (could have been Manychat).
@@ -137,13 +158,24 @@ async function syncThread(env: Env, token: string, other: { id: string; username
     } else {
       const known = await db.getLead(env.DB, other.id);
       const profile = known?.username ? null : await fetchProfile(token, other.id);
-      await db.recordInbound(env.DB, { subscriber_id: other.id, username: profile?.username ?? other.username ?? null, first_name: profile?.name ?? null, text, mid: m.id }, at);
+      const fresh = await db.recordInbound(env.DB, { subscriber_id: other.id, username: profile?.username ?? other.username ?? null, first_name: profile?.name ?? null, text, mid: m.id }, at);
       if (profile) await saveProfile(env.DB, other.id, profile, Date.now());
+      pending = fresh ? { kind: "inbound", lead_id: other.id, mid: m.id, text, at, attachments: [], parts: [], app_id: null } : null;
     }
     await saveParts(env.DB, m.id, partsFromApi(m).filter((p) => p.type !== "unsupported" || !m.message));
     added++;
   }
   if (added) console.log(`sync: recorded ${added} missed message(s) for ${other.username ?? other.id}`);
+  if (pending && flows.left > 0 && now - pending.at < WINDOW_MS) {
+    // Something of ours stored after it (a send the API page didn't list yet) means it was answered.
+    const answered = await env.DB.prepare(`SELECT 1 FROM messages WHERE subscriber_id = ?1 AND role = 'bot' AND created_at > ?2 LIMIT 1`)
+      .bind(other.id, pending.at)
+      .first();
+    if (!answered) {
+      flows.left--;
+      await handleInboundFlow(env, token, pending, undefined, !lead, Date.now()).catch((e) => logError(env.DB, "DM flow", `${other.id} ${pending!.mid} (sync)`, e));
+    }
+  }
   return added;
 }
 

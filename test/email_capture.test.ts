@@ -8,6 +8,7 @@ import worker from "../src/index";
 import { hmacHex } from "../src/meta";
 import type { Env } from "../src/setter";
 import { DEBOUNCE_MS, findEmail, pushToGrokbot } from "../src/substack";
+import { SYNC_FLOWS_PER_RUN, syncRecent } from "../src/sync";
 
 const ME = "17840000000000001";
 const LEAD = "990011";
@@ -48,15 +49,27 @@ async function send(env: Env, text: string) {
 
 let calls: { url: string; body: any }[] = [];
 let hookStatus = 200;
+// What the conversations API lists for the missed-DM sync: one thread per lead, messages oldest first.
+let convs: { lead: string; msgs: { id: string; at: number; from: string; text: string }[] }[] = [];
 beforeEach(() => {
   calls = [];
   hookStatus = 200;
+  convs = [];
   let mid = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) : null;
       calls.push({ url, body });
+      if (url.includes("/me/conversations"))
+        return Response.json({
+          data: convs.map((c) => ({
+            id: `conv-${c.lead}`,
+            updated_time: new Date(Math.max(...c.msgs.map((m) => m.at))).toISOString(),
+            participants: { data: [{ id: ME, username: "me" }, { id: c.lead, username: "lead.handle" }] },
+            messages: { data: [...c.msgs].reverse().map((m) => ({ id: m.id, created_time: new Date(m.at).toISOString(), from: { id: m.from }, message: m.text })) },
+          })),
+        });
       if (url === HOOK) return hookStatus === 200 ? Response.json({ success: true, runUuid: "r" }) : new Response("nope", { status: hookStatus });
       if (url.endsWith("/me/messages")) return Response.json({ recipient_id: LEAD, message_id: `out-${++mid}` });
       if (url.includes("fields=name,username")) return Response.json({ username: "lead.handle", name: "Sam Lee" });
@@ -195,6 +208,79 @@ describe("typing instead of tapping", () => {
     await send(env, "portfolio");
     await send(env, "send it");
     expect(sentTexts()).toEqual(["Where should I email it?"]);
+  });
+});
+
+// 29 Nov 2026: D1 refused reads for 15 h, the webhook's DMs were lost, and the missed-DM sync recorded them afterwards
+// without running anything, so typed "Send it"s and an email sat unanswered.
+describe("DMs the webhook dropped (missed-DM sync)", () => {
+  const later = () => (at = Math.max(at + 1, Date.now() + 1)); // after the sends just stored (they're stamped with the real clock)
+  // The thread as Instagram has it: everything stored so far, plus messages the webhook never brought.
+  async function instagramThread(env: Env, dropped: { text: string; at: number; from?: string }[]) {
+    const { results } = await env.DB.prepare(`SELECT mid, role, text, created_at FROM messages WHERE subscriber_id = ?1 ORDER BY id`).bind(LEAD).all<{ mid: string; role: string; text: string; created_at: number }>();
+    const stored = results.map((m) => ({ id: m.mid, at: m.created_at, from: m.role === "lead" ? LEAD : ME, text: m.text }));
+    convs = [{ lead: LEAD, msgs: [...stored, ...dropped.map((d, i) => ({ id: `dropped-${d.at}-${i}`, at: d.at, from: d.from ?? LEAD, text: d.text }))] }];
+  }
+  async function connectedFunnel() {
+    const env = makeEnv();
+    await funnel(env, 3, true);
+    await db.setSetting(env.DB, "ig_account_id", ME);
+    await send(env, "portfolio"); // the Send it card goes out
+    return env;
+  }
+
+  it("a dropped typed Send it gets the email question, once", async () => {
+    const env = await connectedFunnel();
+    await instagramThread(env, [{ text: "Send it", at: later() }]);
+    expect(await syncRecent(env, Date.now())).toBe(1);
+    expect(sentTexts()).toEqual(["Where should I email it?"]);
+    await syncRecent(env, Date.now()); // the next pass finds nothing new and sends nothing
+    expect(sentTexts()).toEqual(["Where should I email it?"]);
+  });
+
+  it("a dropped email is captured, queued for Substack and answered", async () => {
+    const env = await connectedFunnel();
+    await send(env, "send it");
+    await instagramThread(env, [{ text: "Jo@Gmail.com", at: later() }]);
+    await syncRecent(env, Date.now());
+    expect(sentTexts()).toEqual(["Where should I email it?", "You're in."]);
+    expect(await env.DB.prepare(`SELECT email FROM leads WHERE subscriber_id = ?1`).bind(LEAD).first()).toEqual({ email: "jo@gmail.com" });
+    expect(await env.DB.prepare(`SELECT tag FROM substack_handoffs WHERE email = 'jo@gmail.com'`).first()).toEqual({ tag: "ig-portfolio" });
+  });
+
+  it("only the newest dropped message counts, as the webhook would have seen the thread", async () => {
+    const env = await connectedFunnel();
+    await instagramThread(env, [
+      { text: "Send it", at: later() },
+      { text: "Send it", at: later() },
+    ]);
+    await syncRecent(env, Date.now());
+    expect(sentTexts()).toEqual(["Where should I email it?"]); // not the retry line for a second "Send it"
+  });
+
+  it("leaves a dropped message alone once we've answered after it, or once its 24 h window has closed", async () => {
+    const env = await connectedFunnel();
+    await instagramThread(env, [
+      { text: "Send it", at: later() },
+      { text: "on it, one sec", at: later(), from: ME }, // answered by hand from the phone
+    ]);
+    await syncRecent(env, Date.now());
+    expect(sentTexts()).toEqual([]);
+
+    const old = await connectedFunnel();
+    await instagramThread(old, [{ text: "Send it", at: later() }]);
+    await syncRecent(old, Date.now() + 25 * 3600_000); // the sync only gets to it a day later
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it("runs at most SYNC_FLOWS_PER_RUN automations a pass; the rest stay recorded for you", async () => {
+    const env = makeEnv();
+    await funnel(env, 3, false); // DM "portfolio" asks for the email straight away
+    await db.setSetting(env.DB, "ig_account_id", ME);
+    convs = Array.from({ length: SYNC_FLOWS_PER_RUN + 2 }, (_, i) => ({ lead: `77${i}`, msgs: [{ id: `p${i}`, at: later(), from: `77${i}`, text: "portfolio" }] }));
+    await syncRecent(env, Date.now());
+    expect(sentTexts().filter((t) => t === "Where should I email it?")).toHaveLength(SYNC_FLOWS_PER_RUN);
+    expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM messages WHERE role = 'lead'`).first<{ n: number }>())?.n).toBe(SYNC_FLOWS_PER_RUN + 2);
   });
 });
 
