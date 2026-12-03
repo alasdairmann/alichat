@@ -19,6 +19,7 @@ const MAX_BATCH = 50;
 const RETRY_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000]; // after a webhook call fails; the third failure alerts
 const ONE_AT_A_TIME_MS = 30 * 60_000; // a sent batch with no report holds the next one back this long, then is resent
 const MAX_WAIT_MS = 4 * 60 * 60_000; // ...doubling per unreported batch in a row, up to this
+const CLAIM_MS = 60_000; // a batch being sent is held this long (the webhook call times out at 20 s)
 const UNREPORTED = "grokbot_unreported"; // setting: batches in a row Grokbot accepted but never reported on
 // How long a batch gets to be reported on, after `streak` unreported batches in a row: 30 min, 1 h, 2 h, 4 h, 4 h...
 export const reportWindow = (streak: number) => Math.min(ONE_AT_A_TIME_MS * 2 ** Math.max(0, streak), MAX_WAIT_MS);
@@ -108,9 +109,23 @@ async function batchEmails(d: D1Database, id: string): Promise<string[]> {
 
 // One webhook call. The report token is only ever in this request's body; we keep its hash. A retry gets a new token.
 async function send(env: Env, b: Batch, origin: string, now: number): Promise<void> {
+  // Claim it first: the capture push and the cron can reach the same pending batch together, and two sends meant two
+  // Grokbot runs, the second token voiding the first run's report (four times by 3 Dec 2026). Only one claim wins. The
+  // claim holds it for CLAIM_MS, so if this invocation dies mid-send, the cron picks the batch up again after that.
+  const claim = await env.DB.prepare(
+    `UPDATE grokbot_batches SET next_try_at = ?3, last_error = NULL WHERE id = ?1 AND status = 'pending' AND next_try_at <= ?2`,
+  )
+    .bind(b.id, now, now + CLAIM_MS)
+    .run();
+  if (!claim.meta.changes) return;
   const token = randomHex(24);
   await env.DB.prepare(`UPDATE grokbot_batches SET token_hash = ?2 WHERE id = ?1`).bind(b.id, await hashToken(env, token)).run();
   const emails = await batchEmails(env.DB, b.id);
+  if (!emails.length) {
+    // Two invocations made a batch at the same moment and the other took every email: nothing to hand over.
+    await env.DB.prepare(`DELETE FROM grokbot_batches WHERE id = ?1`).bind(b.id).run();
+    return;
+  }
   const videos = await batchVideos(env.DB, b.id, now).catch(() => []);
   // After unreported batches, say so: Grokbot keeps nothing between runs and otherwise reads each resend as new leads
   // (or the earlier ones as lost). The emails are all in this body; AliChat holds them until a report comes back.
@@ -194,7 +209,8 @@ export async function pushToGrokbot(env: Env, origin: string, now: number, force
   }
   if (force) {
     await setSetting(d, UNREPORTED, "0");
-    await d.prepare(`UPDATE grokbot_batches SET next_try_at = ?1 WHERE status = 'pending'`).bind(now).run();
+    // Only batches waiting out a failed call (last_error set): one mid-send (claimed, last_error cleared) is left alone.
+    await d.prepare(`UPDATE grokbot_batches SET next_try_at = ?1 WHERE status = 'pending' AND last_error IS NOT NULL`).bind(now).run();
   }
   // A batch whose webhook call failed, due for another try.
   const retry = await d.prepare(`SELECT * FROM grokbot_batches WHERE status = 'pending' AND next_try_at <= ?1 ORDER BY created_at LIMIT 1`).bind(now).first<Batch>();

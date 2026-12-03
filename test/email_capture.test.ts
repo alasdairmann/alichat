@@ -419,6 +419,44 @@ describe("handing emails to Grokbot", () => {
     expect(results.map((r) => r.status)).toEqual(["added", "added"]);
   });
 
+  it("hands a batch over once when the capture push and the cron reach it together (3 Dec 2026: two Grokbot runs, one report refused)", async () => {
+    const env = makeEnv();
+    const T = 1_800_000_000_000;
+    await captured(env, ["a@x.com"], T);
+    // Hold the first webhook call open, as Grok Bot's few seconds to answer do, and run the cron in that gap.
+    const real = globalThis.fetch;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let held = false;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === HOOK && !held) {
+        held = true;
+        const res = real(url, init);
+        await gate;
+        return res;
+      }
+      return real(url, init);
+    });
+    const first = pushToGrokbot(env, ORIGIN, T);
+    while (!held) await new Promise((r) => setTimeout(r, 1));
+    await pushToGrokbot(env, ORIGIN, T + 30_000); // the cron minute
+    release();
+    await first;
+    expect(hookCalls()).toHaveLength(1);
+    const { batch_id, report_token } = hookCalls()[0].body;
+    expect((await report(env, { batch_id, report_token, done: true })).status).toBe(200);
+    // A claim left by a send that died is picked up again once it runs out.
+    await captured(env, ["b@x.com"], T + 10 * 60_000);
+    const id = "b_dead";
+    await env.DB.prepare(`INSERT INTO grokbot_batches (id, tag, token_hash, status, created_at, next_try_at) VALUES (?1, 'ig-portfolio', '', 'pending', ?2, ?3)`).bind(id, T + 10 * 60_000, T + 11 * 60_000).run();
+    await env.DB.prepare(`UPDATE substack_handoffs SET batch_id = ?1 WHERE email = 'b@x.com'`).bind(id).run();
+    await pushToGrokbot(env, ORIGIN, T + 10 * 60_000 + 30_000);
+    expect(hookCalls()).toHaveLength(1);
+    await pushToGrokbot(env, ORIGIN, T + 11 * 60_000);
+    expect(hookCalls()).toHaveLength(2);
+    expect(hookCalls()[1].body).toMatchObject({ batch_id: id, emails: ["b@x.com"] });
+  });
+
   it("retries a webhook call that failed, then gives up and puts the emails back in the queue", async () => {
     const env = makeEnv();
     const T = 1_800_000_000_000;
